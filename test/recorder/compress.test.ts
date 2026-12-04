@@ -635,7 +635,7 @@ test("a compressed call finished again by hand while its tab still sends: its st
   const voice = new Uint8Array(speechLike(2).buffer);
   expect(await reply(batch("self-1", 1002, 0.2, voice))).toEqual([200, "ok"]);
   expect(files(`${dir}~1`)).toEqual(before);
-  expect(listing(dir)).toEqual(["events.jsonl", "part.json", "self-1.jsonl", "self-1.pcm"]);
+  expect(listing(dir)).toEqual(["events.jsonl", "part.json", "recording-id.json", "self-1.jsonl", "self-1.pcm"]);
   expect(readFileSync(join(dir, "self-1.pcm")).equals(Buffer.from(voice))).toBe(true);
   expect(logs).toContain("synthetic-call~1 has no done.json (being finished again by hand, or a stream's audio is gone): it is kept as it is and not finished by itself");
   const kept = await offlineRun(`${dir}~1`, { decode: fakeDecode });

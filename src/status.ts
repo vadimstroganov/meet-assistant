@@ -21,6 +21,8 @@ import type { Paths } from "./paths";
 import type { Run } from "./platform/process";
 import { defaultServiceKind, describeServiceState, serviceState, unitPath, type ServiceKind, type ServiceState } from "./platform/service";
 import { liveStandby, pidAlive } from "./recorder/instance";
+import { pendingRemovalProblems } from "./recorder/remove";
+import { deletionStore } from "./recorder/removal-store";
 import { loadSecret } from "./recorder/secret";
 
 export interface StatusDeps {
@@ -60,6 +62,8 @@ export interface StatusReport {
   config?: StatusLine;
   /** The daemon's raw /v2/status, when it answered. */
   daemon: ServiceStatus | null;
+  deletions?: StatusLine;
+  rejoins?: StatusLine & { mergeGapMinutes: number };
 }
 
 function ago(ms: number, now: number): string {
@@ -218,10 +222,12 @@ export async function collectStatus(d: StatusDeps): Promise<StatusReport> {
   // calls and search (the database, read-only)
   let counts: CallCounts | null = null;
   let dbError: string | null = null;
+  let deletionIssues = daemon?.deletionProblems;
   if (d.config.dbPath !== ":memory:" && existsSync(d.config.dbPath)) {
     try {
       const db = d.openDbReadonly(d.config.dbPath);
       try {
+        deletionIssues ??= pendingRemovalProblems(d.paths.recordingsDir, deletionStore(db));
         counts = callCounts(db, now);
       } finally {
         db.close();
@@ -273,8 +279,14 @@ export async function collectStatus(d: StatusDeps): Promise<StatusReport> {
       ? { level: refused > 0 ? "warn" : "ok", ...counts, pending: 0, text: `${counts.total} total, ${counts.today} today, AI notes off${refusedText}` }
       : { level: counts.failed > 0 || refused > 0 ? "warn" : "ok", ...counts, text: `${counts.total} total, ${counts.today} today, ${counts.pending} waiting for notes, ${counts.failed} failed${refusedText}` };
 
+  deletionIssues ??= pendingRemovalProblems(d.paths.recordingsDir);
   return {
     version,
+    ...(deletionIssues.length > 0 ? { deletions: { level: "warn" as const, text: deletionIssues.join("; ") } } : {}),
+    ...(daemon?.mergeGapMinutes !== undefined && { rejoins: {
+      mergeGapMinutes: daemon.mergeGapMinutes, level: daemon.mergeGapMinutes > 0 ? "ok" as const : "off" as const,
+      text: daemon.mergeGapMinutes > 0 ? `group within ${daemon.mergeGapMinutes} min` : "automatic grouping off",
+    } }),
     install: { installed: install !== null, channel: install?.channel ?? null, dataRoot: d.paths.dataRoot },
     service, extension, recording, stt, ai, search, updates, calls,
     ...(daemon?.config?.error
@@ -290,6 +302,8 @@ export function formatStatus(r: StatusReport): string {
   const rows: [string, StatusLine][] = [
     ["service", r.service], ["extension", r.extension], ["recording", r.recording], ["speech", r.stt],
     ["AI notes", r.ai], ["search", r.search], ["updates", r.updates], ["calls", r.calls],
+    ...(r.rejoins ? [["rejoins", r.rejoins] as [string, StatusLine]] : []),
+    ...(r.deletions ? [["deletions", r.deletions] as [string, StatusLine]] : []),
     ...(r.config ? [["config", r.config] as [string, StatusLine]] : []),
   ];
   return [`Meet Assistant ${r.version}${r.install.channel === "main" ? " (main channel)" : ""}`,

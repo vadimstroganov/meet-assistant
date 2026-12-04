@@ -48,7 +48,7 @@ retries and rebuilds, and they share one lock with the service: only one summari
 
 ```console
 $ meet-assistant status
-Meet Assistant 0.9.11
+Meet Assistant 0.10.0
   service    running on 127.0.0.1:27190 (running (pid 4242))
   extension  connected (seen 29 s ago)
   recording  idle
@@ -57,6 +57,7 @@ Meet Assistant 0.9.11
   search     voyage: 41 of 41 calls indexed
   updates    up to date; checked 4 h ago
   calls      41 total, 2 today, 0 waiting for notes, 0 failed
+  rejoins    group within 20 min
 ```
 
 A line that starts with `x` names a problem and the command that fixes it; `!` is a warning and `-` is something

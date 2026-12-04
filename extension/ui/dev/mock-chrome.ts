@@ -11,12 +11,19 @@
 //     | language (a default call language the extension does not list); &os=linux hides the macOS Login Items hint;
 //     | update-ready (a newer release: the version becomes an update button; &upd=fail fails it while preparing);
 //     &ext=<version> gives the extension another version than the service's 0.9.0 (the version's tooltip names both)
-// meetings.html?s=list | empty | offline | slow  (+ #<id> to open a call; &del=busy|offline|fail refuses a delete). Notes: Catch-up with Owen has them, BA daily's
+// meetings.html?s=list | empty | offline | slow  (+ #<id> to open a call; &del=busy|offline|fail refuses a delete). Notes: Catch-up with Owen has them, Team daily's
 //   are being prepared, Partner sync's are updating; &notes=ready|pending|updating|off|failed|none sets every call's;
 //   &notes=arriving: the processing call (bcd-ijkl-nop) turns ready after 10 s; every call's notes are missing for the
 //   first 20 s (the service has not stored the call yet), then being prepared, then there after 40 s, without a reload. &warn=ai-paused shows why notes wait. Mock data only; never shipped.
+// Design review has two recordings: #group-first or #group-later opens the meeting. Split, merge, rename, delete,
+// copy and download work locally. &notes=unwritten|failed|off shows the whole-meeting notes states; requesting notes
+// completes after 1.5 s. &group=failed|empty shows partial or empty transcripts. &changed=delete|rename|notes|group
+// splits the meeting before the first matching action, requiring a fresh confirmation. &legacy=1 omits group fields.
 
 import type { CallNotes, CallSummary, CaptureHealth, NotesState, ServiceStatus, TabState, Transcript } from "../shared";
+import { rejoinLabel, type MembershipGuard } from "../../src/shared";
+import { offset } from "../shared";
+import { notesMarkdown } from "../notes";
 
 const params = new URLSearchParams(location.search);
 const s = params.get("s") ?? "recording";
@@ -30,9 +37,9 @@ const calls: CallSummary[] = [
   { id: "mud19f0c-proc02", part: 1, title: "bcd-ijkl-nop", code: "bcd-ijkl-nop", startedAt: today(20, 2), endedAt: today(20, 8), durationMs: 6 * min, status: "processing", participants: ["Anna Test", "Boris Test"], turns: 0 },
   { id: "mud0x4ll-ready3", part: 1, title: "Partner sync with Northwind", code: "cde-jklm-opq", startedAt: today(18, 0), endedAt: today(18, 35), durationMs: 35 * min, status: "ready", participants: ["Nadia Kerr", "Emily Carter"], turns: 12, language: "en" },
   { id: "mud0z7yy-ready1", part: 1, title: "Catch-up with Owen", code: "abc-hjkl-mnp", startedAt: today(16, 30), endedAt: today(17, 28), durationMs: 58 * min, status: "ready", participants: ["Nadia Kerr", "Owen Castillo", "Maya Brennan"], turns: 14 },
-  { id: "mud0p1qq-ready2", part: 1, title: "BA daily", code: "efg-lmnp-qrs", startedAt: today(11, 0), endedAt: today(11, 24), durationMs: 24 * min, status: "ready", participants: ["Nadia Kerr", "Priya Raman"], turns: 22 },
-  { id: "muczz1aa-retry1", part: 1, title: "SSR / SEO", code: "fgh-mnpq-rst", startedAt: yesterday(14, 0), endedAt: yesterday(14, 45), durationMs: 45 * min, status: "retrying", participants: ["Nadia Kerr", "Felix Hartmann"], turns: 0, nextAttemptAt: now + 38 * min, error: "4 STT request(s) failed: HTTP 503: Service Unavailable" },
-  { id: "muczy2bb-fail01", part: 1, title: "Platform leads sync", code: "ghj-npqr-stu", startedAt: yesterday(11, 30), endedAt: yesterday(12, 1), durationMs: 31 * min, status: "failed", participants: ["Nadia Kerr"], turns: 0, error: "SttIncomplete: 3 pieces failed after 7 attempts" },
+  { id: "mud0p1qq-ready2", part: 1, title: "Team daily", code: "efg-lmnp-qrs", startedAt: today(11, 0), endedAt: today(11, 24), durationMs: 24 * min, status: "ready", participants: ["Nadia Kerr", "Priya Raman"], turns: 22 },
+  { id: "muczz1aa-retry1", part: 1, title: "Website review", code: "fgh-mnpq-rst", startedAt: yesterday(14, 0), endedAt: yesterday(14, 45), durationMs: 45 * min, status: "retrying", participants: ["Nadia Kerr", "Felix Hartmann"], turns: 0, nextAttemptAt: now + 38 * min, error: "4 STT request(s) failed: HTTP 503: Service Unavailable" },
+  { id: "muczy2bb-fail01", part: 1, title: "Leads sync", code: "ghj-npqr-stu", startedAt: yesterday(11, 30), endedAt: yesterday(12, 1), durationMs: 31 * min, status: "failed", participants: ["Nadia Kerr"], turns: 0, error: "SttIncomplete: 3 pieces failed after 7 attempts" },
   { id: "muczx3cc-empty1", part: 1, title: "hjk-pqrs-tuv", code: "hjk-pqrs-tuv", startedAt: yesterday(9, 55), endedAt: yesterday(10, 1), durationMs: 6 * min, status: "empty", participants: [], turns: 0 },
 ];
 
@@ -90,9 +97,65 @@ const partnerNotes: CallNotes = {
   keywords: ["pilot", "dashboard"],
 };
 const notesOverride = params.get("notes");
+const firstGuard: MembershipGuard = { count: 1, digest: "b".repeat(64) };
+const laterGuard: MembershipGuard = { count: 1, digest: "c".repeat(64) };
+const groupGuard: MembershipGuard = { count: 2, digest: "a".repeat(64) };
+const groupFirst: CallSummary = {
+  id: "group-first", part: 1, title: "Design review", code: "abc-defg-hij", startedAt: now - 5 * 3600_000,
+  endedAt: now - 5 * 3600_000 + 10 * min, durationMs: 10 * min, status: "ready", participants: ["Anna Test", "Boris Test"],
+  turns: 2, language: "en", guard: firstGuard,
+};
+const groupLater: CallSummary = {
+  ...groupFirst, id: "group-later", title: "Design review rejoin", startedAt: groupFirst.startedAt + 12 * min,
+  endedAt: groupFirst.startedAt + 27 * min, durationMs: 15 * min, guard: laterGuard,
+  mergePrevious: groupFirst.id, mergePreviousGuard: firstGuard,
+};
+const groupBreak = { at: 12 * 60, gap: 2 * 60 };
+const groupNotes: CallNotes = {
+  short_summary: "Anna and Boris reviewed the navigation before the break and agreed on the next steps after rejoining.",
+  overview: "- **Navigation**: keep the meeting list visible.\n- **Next steps**: test the revised layout.",
+  action_items: [{ owner: "Anna Test", task: "Share the revised layout with Boris", due: null }],
+  decisions: ["Keep the meeting list visible."], open_questions: [], keywords: ["navigation", "layout"],
+};
+let groupNotesState = (notesOverride ?? "ready") as NotesState;
+let notesRequestedAt: number | null = null;
+const legacy = params.get("legacy") === "1";
+const groupedSummary = (): CallSummary => ({
+  ...groupFirst, endedAt: groupLater.endedAt, durationMs: 25 * min, turns: 4,
+  parts: [groupFirst.id, groupLater.id], guard: groupGuard,
+  ...(params.get("group") === "failed" ? { status: "failed", error: "One recording couldn't be transcribed." }
+    : params.get("group") === "empty" ? { status: "empty", turns: 0 } : {}),
+});
+if (legacy) {
+  calls.splice(2, 0, ...[groupFirst, groupLater].map(({ guard, mergePrevious, mergePreviousGuard, ...recording }) => recording));
+} else calls.splice(2, 0, groupedSummary());
+
+function groupTranscript(summary: CallSummary): Transcript {
+  const second = summary.id === groupLater.id;
+  const turns = [
+    { index: 0, text: second ? "Let's continue with the revised layout." : "Let's review the navigation.", speakerId: 0, speakerName: "Anna Test", startTime: 14, endTime: 25 },
+    { index: 1, text: second ? "Please send me the revised layout." : "Keep the meeting list visible.", speakerId: 1, speakerName: "Boris Test", startTime: 60, endTime: 70 },
+  ];
+  if (summary.parts) turns.push(...groupTranscript(groupLater).turns.map(t => ({ ...t, index: t.index + 2, startTime: t.startTime + groupBreak.at, endTime: t.endTime + groupBreak.at })));
+  return {
+    title: summary.title, language: "en", meetingDate: new Date(summary.startedAt).toISOString(), duration: (summary.durationMs ?? 0) / min,
+    meetingLink: "https://meet.google.com/abc-defg-hij", participants: summary.participants.map(name => ({ name, email: null })),
+    speakers: [{ id: 0, name: "Anna Test" }, { id: 1, name: "Boris Test" }], turns,
+  };
+}
+
+function splitPreview(): void {
+  const at = calls.findIndex(c => c.id === groupFirst.id && c.parts);
+  if (at >= 0) calls.splice(at, 1, { ...groupFirst }, { ...groupLater });
+}
+
 function notesFor(id: string): { notesState?: NotesState; notes?: CallNotes | null; dbId?: string } {
   const dbId = `meet:${id}`;
   if (notesOverride === "none") return {};
+  if (id === groupFirst.id && calls.find(c => c.id === id)?.parts) {
+    if (notesRequestedAt !== null && Date.now() - notesRequestedAt >= 1500) groupNotesState = "ready";
+    return { notesState: groupNotesState, notes: groupNotesState === "ready" || groupNotesState === "updating" ? groupNotes : null };
+  }
   if (notesOverride === "arriving") {
     const age = Date.now() - now;
     return age < 20_000 ? {} : age < 40_000 ? { dbId, notesState: "pending", notes: null } : { dbId, notesState: "ready", notes: owenNotes };
@@ -148,6 +211,7 @@ const serviceStatus: ServiceStatus = {
   disk: { free: diskState === "critical" ? 0.8e9 : diskState === "low" ? 3.2e9 : 182.6e9, total: 494.4e9, state: diskState },
   apiKey: warn !== "stt-missing",
   finishing: { current: null, queued: 0 },
+  ...(!legacy && { meetingGuards: 1 as const, mergeGapMinutes: 20 }),
   version: "0.9.0",
   language: warn === "language" ? "de" : s === "lobby-default" ? "en" : "ru",
   stt: { provider: "deepinfra", key: warn === "stt-missing" ? "missing" : warn === "stt-rejected" ? "rejected" : "ok" },
@@ -163,6 +227,7 @@ const serviceStatus: ServiceStatus = {
     : warn === "update-ready" ? { current: "0.9.0", available: "0.9.1", state: "available", selfUpdate: true }
       : { current: "0.9.0", state: "up_to_date" },
 };
+if (notesOverride === "off") serviceStatus.ai = { provider: "none", state: "off", message: "AI notes are turned off in settings." };
 // &warn=update-ready: a newer release is out; asking for it walks through the steps the service reports (checking,
 // preparing, waiting for a call to end, restarting), a few seconds each; &upd=fail makes the preparing step fail.
 let updateAskedAt: number | null = null;
@@ -188,6 +253,7 @@ function checkAi(): ServiceStatus["ai"] {
 let auto = s !== "idle-off" && s !== "manual" && s !== "lobby-off";
 const delay = <T>(v: T, ms = 180) => new Promise<T>((r) => setTimeout(() => r(v), ms));
 const offline = s.startsWith("offline");
+let changedOnce = false;
 
 (globalThis as unknown as { chrome: unknown }).chrome = {
   runtime: {
@@ -195,7 +261,7 @@ const offline = s.startsWith("offline");
     getURL: (p: string) => `/${p}`,
     getManifest: () => ({ version: params.get("ext") ?? "0.9.0" }),
     async getPlatformInfo() { return { os: params.get("os") ?? "mac", arch: "arm64", nacl_arch: "arm" }; },
-    async sendMessage(m: { ui: string; id?: string; title?: string }) {
+    async sendMessage(m: { ui: string; id?: string; title?: string; guard?: MembershipGuard; previousGuard?: MembershipGuard; action?: string; previousId?: string }) {
       if (m.ui === "service") {
         return delay({ ok: true, data: { state: offline ? "offline" : "ok", build: "mock", status: offline ? null : { ...serviceStatus, update: updateStatus() }, stuckReload: warn === "reload" } });
       }
@@ -212,14 +278,51 @@ const offline = s.startsWith("offline");
         return delay({ ok: true, data: structuredClone(calls) }, s === "slow" ? 1500 : 180); // fresh objects, as from JSON
       }
       if (m.ui === "call") {
-        const summary = calls.find((c) => c.id === m.id);
+        const summary = calls.find((c) => c.id === m.id || c.parts?.includes(m.id ?? ""));
         if (!summary) return delay({ ok: false, error: "not_found" });
+        if (summary.id === groupFirst.id || summary.id === groupLater.id) {
+          return delay({ ok: true, data: { summary: structuredClone(summary), transcript: summary.status === "empty" ? null : groupTranscript(summary),
+            ...(summary.parts && { breaks: [groupBreak] }), ...notesFor(summary.id) } });
+        }
         const ready = summary.status === "ready";
         const spoken = { ...transcript, title: summary.title, language: summary.language ?? "ru" };
         return delay({ ok: true, data: { summary, transcript: ready ? spoken : null, ...(ready ? notesFor(summary.id) : {}) } }, s === "slow" ? 1500 : 250);
       }
       if (m.ui === "markdown") {
+        const summary = calls.find(c => c.id === m.id || c.parts?.includes(m.id ?? ""));
+        if (summary?.id === groupFirst.id || summary?.id === groupLater.id) {
+          const t = groupTranscript(summary);
+          const marks = summary.parts ? [{ at: groupBreak.at, text: `[${offset(groupBreak.at)}] ${rejoinLabel(groupBreak.gap)}` }] : [];
+          const rows = [...marks, ...t.turns.map(turn => ({ at: turn.startTime, text: `[${offset(turn.startTime)}] ${turn.speakerName}: ${turn.text}` }))].sort((a, b) => a.at - b.at);
+          const notes = notesFor(summary.id);
+          return delay({ ok: true, data: `# ${summary.title}\n\n${notes.notesState === "ready" && notes.notes ? notesMarkdown(notes.notes) + "\n" : ""}${rows.map(row => row.text).join("\n\n")}\n` });
+        }
         return delay({ ok: true, data: `# ${transcript.title}\n\n- Date: ${transcript.meetingDate}\n\n${LINES.map(([who, text], i) => `[00:${String(14 + i).padStart(2, "0")}] ${who}: ${text}`).join("\n")}\n` });
+      }
+      const target = calls.find(c => c.id === m.id || c.parts?.includes(m.id ?? ""));
+      if (!changedOnce && params.get("changed") === m.ui && target?.parts) {
+        changedOnce = true;
+        splitPreview();
+        return delay({ ok: false, error: "changed" });
+      }
+      if (m.guard && (m.guard.count !== target?.guard?.count || m.guard.digest !== target.guard.digest)) return delay({ ok: false, error: "changed" });
+      if (m.ui === "group") {
+        if (m.action === "split" && target?.parts) {
+          splitPreview();
+          return delay({ ok: true, data: { id: groupLater.id } });
+        }
+        const previous = calls.find(c => c.id === m.previousId);
+        if (m.action === "merge" && target?.id === groupLater.id && previous?.id === groupFirst.id && m.previousGuard?.digest === previous.guard?.digest) {
+          const at = calls.indexOf(previous);
+          calls.splice(at, 2, { ...groupedSummary(), title: previous.title });
+          return delay({ ok: true, data: { id: groupFirst.id } });
+        }
+        return delay({ ok: false, error: "changed" });
+      }
+      if (m.ui === "notes" && target?.parts) {
+        groupNotesState = "pending";
+        notesRequestedAt = Date.now();
+        return delay({ ok: true, data: { ok: true } });
       }
       if (m.ui === "delete") {
         // &del=busy|offline|fail answers a delete as the service would when it cannot.

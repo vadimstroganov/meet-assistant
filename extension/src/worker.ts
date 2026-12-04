@@ -11,13 +11,13 @@
 // with a problem, a disk running out and an extension that needs a reload by hand (notify.ts).
 
 import {
-  CALL_ID, DEFAULT_LANGUAGE_KEY, EXTENSIONS_PAGE, callLanguage, callTitle, type BadgeControl, type CallSummary, type CaptureProblem,
+  CALL_ID, DEFAULT_LANGUAGE_KEY, EXTENSIONS_PAGE, callLanguage, callTitle, validMembershipGuard, type BadgeControl, type CallSummary, type CaptureProblem,
   type DeliveryReply, type PageEvent, type ServiceStatus, type UiError, type UiReply,
 } from "./shared";
 import { HEALTH_AFTER_MS, RELOAD_NOTICE, callNotices, diffCalls, diskCheck, healthNotice, isSeen, reloadNotice, type Notice } from "./notify";
 import { MANIFEST_GUARD_KEY, RELOAD_GUARD_KEY, manifestMismatch, planManifestReload, planReload, reloadStuck } from "./reload-guard";
 import { buildHeaders } from "./build-header";
-import { META_HEADER, ROUTES, callPath, serviceProofInput } from "../../src/recorder/wire-contract";
+import { GUARDED_PREFIX, META_HEADER, ROUTES, callPath, guardedRoute, serviceProofInput } from "../../src/recorder/wire-contract";
 
 declare const __GMC_TOKEN__: string;
 declare const __GMC_BUILD__: string;
@@ -203,6 +203,16 @@ async function api(path: string, as: "json" | "text", init: RequestInit = {}): P
     verifiedUntil = 0; // whatever answered next must prove itself again
     return failure("offline");
   }
+  const guarded = path.startsWith(GUARDED_PREFIX);
+  if (guarded && response.status === 404) return failure("changed"); // the daemon may have rolled back
+  const jsonError = response.headers.get("content-type")?.includes("application/json");
+  if (!response.ok && (guarded || jsonError ||
+      [ROUTES.callGroup, ROUTES.callNotes].some(route => route === path))) {
+    const body = jsonError ? await response.json().catch(() => null) : { error: await response.text().catch(() => "") };
+    const error = response.status === 409 ? "busy" : response.status === 412 ? "changed"
+      : response.status === 404 ? "not_found" : response.status === 400 ? "bad_request" : "failed";
+    return { ok: false, error, ...(typeof body?.error === "string" && body.error && { reason: body.error }) };
+  }
   if (response.status === 404) return failure("not_found");
   if (response.status === 400) return failure("bad_request");
   if (response.status === 409) return failure("busy");
@@ -228,6 +238,11 @@ async function serviceStatus(): Promise<ServiceStatus | null> {
   if (!reply.ok || !isStatus(reply.data)) return null;
   await rememberLanguage(reply.data.language);
   return reply.data;
+}
+
+// Grouped reads are opt-in only after the service advertises identity guards.
+async function groupedQuery(separator = "?"): Promise<string> {
+  return (await serviceStatus())?.meetingGuards === 1 ? `${separator}groups=1` : "";
 }
 
 let languageKept: string | null = null;
@@ -260,7 +275,7 @@ async function onUi(m: Record<string, unknown>): Promise<UiReply> {
   }
   if (m.ui === "calls") {
     const limit = typeof m.limit === "number" && Number.isFinite(m.limit) ? Math.min(200, Math.max(1, Math.floor(m.limit))) : 50;
-    const reply = await api(`${ROUTES.calls}?limit=${limit}`, "json");
+    const reply = await api(`${ROUTES.calls}?limit=${limit}${await groupedQuery("&")}`, "json");
     return reply.ok ? { ok: true, data: (reply.data as { calls?: unknown }).calls ?? [] } : reply;
   }
   if (m.ui === "update") return api(ROUTES.updateInstall, "json", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
@@ -268,17 +283,42 @@ async function onUi(m: Record<string, unknown>): Promise<UiReply> {
   if (m.ui === "ai.resume") return api(ROUTES.aiResume, "json", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
   if (typeof m.id !== "string" || !CALL_ID.test(m.id)) return failure("bad_request");
   const path = callPath(m.id);
-  if (m.ui === "call") return api(path, "json");
-  if (m.ui === "markdown") return api(`${path}/markdown`, "text");
+  if (m.ui === "call") return api(`${path}${await groupedQuery()}`, "json");
+  if (m.ui === "markdown") return api(`${path}/markdown${await groupedQuery()}`, "text");
+  if (m.startedAt !== undefined && (typeof m.startedAt !== "number" || !Number.isFinite(m.startedAt))) return failure("bad_request");
+  if (m.parts !== undefined) return failure("changed");
+  if (m.guard !== undefined && !validMembershipGuard(m.guard)) return failure("bad_request");
+  const startedAt = typeof m.startedAt === "number" ? Math.round(m.startedAt) : undefined;
+  const guard = validMembershipGuard(m.guard) ? m.guard : undefined;
+  if (guard) {
+    const status = await serviceStatus();
+    if (status === null) return failure("offline");
+    if (status.meetingGuards !== 1) return failure("changed");
+  }
+  const confirmation = { startedAt, guard };
+  const mutation = (url: string) => guard ? guardedRoute(url) : url;
+  const post = (url: string, body: Record<string, unknown>) => api(mutation(url), "json",
+    { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  if (m.ui === "group") {
+    if (!guard || (m.action !== "split" && (m.action !== "merge" || !validMembershipGuard(m.previousGuard))) ||
+        typeof m.previousId !== "string" || !CALL_ID.test(m.previousId)) return failure("bad_request");
+    return post(ROUTES.callGroup, { id: m.id, action: m.action, previousId: m.previousId, previousGuard: m.previousGuard, ...confirmation });
+  }
+  if (m.ui === "notes") return guard ? post(ROUTES.callNotes, { id: m.id, ...confirmation }) : failure("bad_request");
   if (m.ui === "rename") {
     const title = callTitle(m.title);
     if (title === null) return failure("bad_request");
-    return api(`${path}/title`, "json", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title }) });
+    return post(`${path}/title`, { title, ...confirmation });
   }
   if (m.ui === "delete") {
-    // The start the page showed: the service deletes nothing if the id has become another call since.
-    const started = typeof m.startedAt === "number" && Number.isFinite(m.startedAt) ? `?startedAt=${Math.round(m.startedAt)}` : "";
-    return api(`${path}${started}`, "json", { method: "DELETE" });
+    const query = new URLSearchParams();
+    if (startedAt !== undefined) query.set("startedAt", String(startedAt));
+    if (guard) {
+      query.set("count", String(guard.count));
+      query.set("digest", guard.digest);
+    }
+    const url = mutation(path);
+    return api(query.size ? `${url}?${query}` : url, "json", { method: "DELETE" });
   }
   return failure("bad_request");
 }
@@ -332,7 +372,7 @@ const OLD_SEEN_CALLS = "seenCalls";
 let checkingCalls: Promise<void> | null = null;
 function checkCalls(): Promise<void> {
   checkingCalls ??= (async () => {
-    const reply = await api(`${ROUTES.calls}?limit=20`, "json");
+    const reply = await api(`${ROUTES.calls}?limit=20${await groupedQuery("&")}`, "json");
     const calls = reply.ok ? (reply.data as { calls?: unknown }).calls : undefined;
     if (!Array.isArray(calls)) return;
     const stored = (await chrome.storage.local.get(SEEN_CALLS)) as Record<string, unknown>;

@@ -14,7 +14,7 @@ step in development. The binding design is [docs/design-v2.md](docs/design-v2.md
 | `src/cli/registry.ts`, `src/cli/commands/<name>.ts` | one file per command; `deps.ts` is the seam (config, DB, LLM, output) |
 | `src/daemon/main.ts` | the service: instance lock, recorder first, then the guarded hooks `startStore`, `startAiWorker`, `startUpdaterHook` |
 | `src/daemon/ai-worker.ts`, `updater.ts`, `logger.ts` | AI notes + search index passes; reconcile, activation confirm, update timer; `logs/daemon.log` |
-| `src/recorder/` | the recorder core: `service.ts` (starts it, `activity()`), `app.ts` (HTTP `/v2/*`), `ingest.ts`, `finish.ts`, `job.ts` (pipeline child), `pipeline.ts`, `chat.ts` (chat events → turns), `stt/`, `compress.ts`, `retention.ts`, `calls.ts`, `instance.ts` (one daemon per data root), `extension-tracker.ts` |
+| `src/recorder/` | the recorder core: `service.ts` (starts it, `activity()`), `app.ts` (HTTP `/v2/*`), `ingest.ts`, `finish.ts`, `job.ts` (pipeline child), `pipeline.ts`, `chat.ts` (chat events → turns), `stt/`, `compress.ts`, `retention.ts`, `calls.ts`, `meeting-groups.ts` (rejoins as one meeting, a view), `group-notes.ts`, `remove.ts` (deleting a meeting, with recovery), `recording-id.ts`, `instance.ts` (one daemon per data root), `extension-tracker.ts` |
 | `src/recorder/wire-contract.ts` | frozen extension↔daemon identifiers (see Contracts) |
 | `src/store/` | the outbox (`transcript.json` → `calls`, `db.json` markers), dedupe, titles, the notes a call detail shows |
 | `src/config.ts`, `src/paths.ts` | the flat config key set; every on-disk location |
@@ -120,6 +120,12 @@ commands, flags, keys and messages of `docs/install-with-ai.md`, the guide a use
 - `CURRENT_SCHEMA_VERSION = N` stays a one-line literal in `src/db/index.ts` (read from source by release tooling).
 
 ## Gotchas worth knowing
+
+Meeting groups are a directory-based view requested with `groups=1`; the archive, search, CLI and MCP keep
+individual recordings and their notes. Mutations confirm recording identities with a membership guard.
+Whole-meeting notes live in the first recording's `group-notes-<digest>.json`; only a live finish authorizes
+automatic notes for that exact input within seven days. Historical meetings need a guarded request. All notes
+share the AI lock, attempt budget and provider breaker, including model fallbacks.
 
 Recorder and extension:
 - Nothing may throw into Meet: MAIN-realm hooks call the native first and wrap their work. Content scripts are classic

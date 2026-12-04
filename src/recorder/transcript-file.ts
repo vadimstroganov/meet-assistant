@@ -6,11 +6,12 @@
 // changes its hash, which is what the store's outbox watches, so the database follows a rename even when the
 // immediate update (onRetitled) could not be made.
 
-import { readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
-import { CALL_ID } from "../../extension/src/shared";
-import { readJson, writeFileAtomic } from "./files";
+import { CALL_ID, callTitle } from "../../extension/src/shared";
+import { readJson, writeFileAtomic, writeJsonAtomic, type Log } from "./files";
 import { toMarkdown, validate, type Transcript } from "./pipeline";
+import { PENDING_TITLE } from "./wire-contract";
 
 export const TRANSCRIPT_SCHEMA = "google-meet-catcher/transcript@1";
 
@@ -68,13 +69,16 @@ export function readTranscriptFile(dir: string): { text: string; transcript: Tra
  * transcript to rename, and then the caller keeps the title with the call's events. `title` is already a valid title.
  */
 export function setTitle(dir: string, title: string, onRetitled?: RetitleListener): boolean {
-  if (!CALL_ID.test(basename(dir))) return false;
+  if (!CALL_ID.test(basename(dir)) || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false;
   const done = readJson<{ status?: unknown }>(join(dir, "done.json"));
   const transcript = readJson<Transcript>(join(dir, "transcript.json"));
   if (done?.status !== "published" || transcript === null || typeof transcript !== "object") return false;
-  if (transcript.title !== title) {
+  const pending = join(dir, PENDING_TITLE);
+  if (transcript.title !== title || existsSync(pending)) {
+    writeJsonAtomic(pending, { title });
     transcript.title = title;
     writeTranscript(dir, transcript);
+    rmSync(pending);
   }
   try {
     onRetitled?.(dir, title);
@@ -82,4 +86,26 @@ export function setTitle(dir: string, title: string, onRetitled?: RetitleListene
     // the outbox catches the rename through the transcript's hash
   }
   return true;
+}
+
+/** Before ingest and the database outbox, complete only renames with a durable request. */
+export function recoverTitles(callsDir: string, log: Log): void {
+  try {
+    if (!existsSync(callsDir)) return;
+    for (const entry of readdirSync(callsDir, { withFileTypes: true })) {
+      const id = entry.name;
+      if (!entry.isDirectory() || !CALL_ID.test(id)) continue;
+      const dir = join(callsDir, id);
+      const pending = join(dir, PENDING_TITLE);
+      if (!existsSync(pending)) continue;
+      try {
+        const title = callTitle(readJson<{ title?: unknown }>(pending)?.title);
+        if (title === null || !setTitle(dir, title)) throw new Error("Cannot read the requested title or published transcript");
+      } catch (error) {
+        log(`could not recover title of ${id}: ${String(error)}`);
+      }
+    }
+  } catch (error) {
+    log(`could not check pending renames in ${callsDir}: ${String(error)}`);
+  }
 }

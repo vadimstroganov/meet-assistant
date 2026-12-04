@@ -8,7 +8,7 @@ import {
 } from "./shared";
 import { chatLabel, oneLine, speakerLabel } from "../../src/core/chat";
 import { notesRefreshDue, notesText, notesView, shownNotes, withNotes } from "./notes";
-import { DEFAULT_LANGUAGE, callLanguage, speakerBlocks, START_COMMAND, STATUS_COMMAND, type CallDetail } from "../src/shared";
+import { DEFAULT_LANGUAGE, callLanguage, rejoinLabel, speakerBlocks, START_COMMAND, STATUS_COMMAND, type CallDetail } from "../src/shared";
 
 // What the worker returns for one call; notesState and notes come from daemons that store calls in the database.
 type Detail = CallDetail<Transcript>;
@@ -20,6 +20,8 @@ let selected: string | null = null;
 let detail: Detail | null = null;
 let detailAt = 0;
 let detailFor: string | null = null;
+let detailRequest = 0;
+let callsRequest = 0;
 let detailError: "not_found" | "offline" | "failed" | null = null;
 let listQuery = "";
 let textQuery = "";
@@ -36,7 +38,9 @@ document.getElementById("list-search-icon")!.append(icon("search"));
 // ---- data ---------------------------------------------------------------------------------------------------------
 
 async function loadCalls(): Promise<void> {
+  const request = ++callsRequest;
   const reply = await ask<CallSummary[]>({ ui: "calls", limit: 200 });
+  if (request !== callsRequest) return;
   offline = !reply.ok && reply.error === "offline";
   if (reply.ok) calls = reply.data;
   else if (calls === null && !offline) calls = [];
@@ -48,10 +52,12 @@ async function loadStatus(): Promise<void> {
 }
 
 async function loadDetail(id: string): Promise<void> {
+  const request = ++detailRequest;
   detailFor = id;
+  detailAt = Date.now();
   detailError = null;
   const reply = await ask<Detail>({ ui: "call", id });
-  if (detailFor !== id) return; // the user moved on while this loaded
+  if (request !== detailRequest || selected !== id) return;
   detailAt = Date.now();
   if (reply.ok) detail = reply.data;
   else { detail = null; detailError = reply.error === "not_found" ? "not_found" : reply.error === "offline" ? "offline" : "failed"; }
@@ -59,10 +65,13 @@ async function loadDetail(id: string): Promise<void> {
 
 // Notes arrive without the call's summary changing: the open call is asked again now and then (notes.ts says when).
 const readySeen = new Map<string, number>(); // call -> when this page saw it turn ready
+const includesRecording = (c: CallSummary, id: string | null): boolean => id !== null && (c.id === id || c.parts?.includes(id) === true);
+const listedSelection = () => calls?.find((c) => includesRecording(c, selected));
 
 function detailDue(now: number): boolean {
   if (detail === null || selected === null || detailFor !== selected) return false;
-  const call = calls?.find((c) => c.id === selected) ?? detail.summary;
+  const call = listedSelection() ?? detail.summary;
+  if (call.status === "processing" && now - detailAt >= 5000) return true;
   return notesRefreshDue({ notesState: detail.notesState, call, readyAt: readySeen.get(call.id), fetchedAt: detailAt, service: status }, now);
 }
 
@@ -108,9 +117,9 @@ function renderList(): void {
   for (const c of shown) {
     const label = dayLabel(c.startedAt);
     if (label !== day) { day = label; nodes.push(h("h2", { class: "group-title" }, label)); }
-    const sub = [clock(c.startedAt), durationLabel(c.durationMs)].filter(Boolean).join(" · ");
+    const sub = [clock(c.startedAt), durationLabel(c.durationMs), c.parts && plural(c.parts.length, "recording", "recordings")].filter(Boolean).join(" · ");
     nodes.push(h("button", {
-      class: "item", type: "button", "aria-current": c.id === selected ? "true" : "false", title: c.title,
+      class: "item", type: "button", "aria-current": includesRecording(c, selected) ? "true" : "false", title: c.title,
       onclick: () => { location.hash = encodeURIComponent(c.id); },
     }, h("span", { class: "item-text" }, h("span", { class: "item-title" }, c.title), h("span", { class: "item-sub" }, sub, languageTag(listedLanguage(c), defaultLanguageOf(status)))), chip(c.status)));
   }
@@ -131,10 +140,18 @@ const SERVICE_DOWN = "Recording service isn't responding";
 
 // "Today at 4:30 PM · 58 min", "September 21, 2025 at 10:00 AM · 1 hr": the year only for another year's calls.
 function metaLine(s: CallSummary, t: Transcript | null): string {
-  const dur = t !== null ? durationLabel(t.duration * 60_000) : durationLabel(s.durationMs);
+  const dur = t !== null && !s.parts ? durationLabel(t.duration * 60_000) : durationLabel(s.durationMs);
   // Who took part is shown right below as chips; the line carries only when and how long.
-  return [capitalize(whenLabel(s.startedAt)), dur].filter(Boolean).join(" · ");
+  return [capitalize(whenLabel(s.startedAt)), dur, s.parts && plural(s.parts.length, "recording", "recordings")].filter(Boolean).join(" · ");
 }
+
+const actionTarget = (s: CallSummary) => ({
+  id: s.id, startedAt: s.startedAt,
+  ...(s.guard && { guard: s.guard }),
+});
+
+// An earlier grouped daemon may still return parts. Its grouped view is read-only.
+const canChange = (s: CallSummary): boolean => !s.parts || !!s.guard;
 
 // The language the call was spoken in: its transcript's (one from before languages was in DEFAULT_LANGUAGE), else the
 // list's, else the service's default.
@@ -152,7 +169,7 @@ function renderHead(s: CallSummary, t: Transcript | null, pose: Pose | null): HT
       editing = false;
       const title = input.value.trim();
       if (!save || !title || title === s.title) { render(); return; }
-      void ask<CallSummary>({ ui: "rename", id: s.id, title }).then((reply) => {
+      void ask<CallSummary>({ ui: "rename", ...actionTarget(s), title }).then((reply) => {
         if (reply.ok) {
           if (detail && detail.summary.id === s.id) {
             detail.summary = reply.data;
@@ -160,7 +177,10 @@ function renderHead(s: CallSummary, t: Transcript | null, pose: Pose | null): HT
           }
           if (calls) calls = calls.map((c) => (c.id === s.id ? reply.data : c));
           toast("Meeting renamed");
-        } else toast(reply.error === "offline" ? "Couldn't rename: the service isn't responding" : "Couldn't rename the meeting");
+        } else if (reply.error === "changed") {
+          toast("The meeting changed. Check its recordings and try again.");
+          void refresh(true);
+        } else toast(reply.reason ?? (reply.error === "offline" ? "Couldn't rename: the service isn't responding" : "Couldn't rename the meeting"));
         render();
       });
     };
@@ -174,11 +194,12 @@ function renderHead(s: CallSummary, t: Transcript | null, pose: Pose | null): HT
   } else {
     // The pencil follows the title's last word, however many lines it wraps to; ⋯ keeps the heading's far corner.
     titleRow.append(h("h1", { class: "title" }, t?.title ?? s.title,
-      h("button", { class: "icon-btn title-edit", type: "button", "aria-label": "Rename meeting", title: "Rename", onclick: () => { editing = true; render(); } }, icon("pencil"))));
+      canChange(s) ? h("button", { class: "icon-btn title-edit", type: "button", "aria-label": "Rename meeting", title: "Rename", onclick: () => { editing = true; render(); } }, icon("pencil")) : null));
     const more = moreMenu(s);
     if (more !== null) titleRow.append(more);
   }
   return h("header", { class: "head" }, pose && mascot(pose, "head-mascot"), titleRow,
+    editing && s.parts ? h("p", { class: "meta" }, "The meeting uses the title of its first recording.") : null,
     h("p", { class: "meta" }, metaLine(s, t), languageTag(t !== null ? callLang(s, t) : listedLanguage(s), defaultLanguageOf(status))));
 }
 
@@ -206,7 +227,12 @@ function plainText(s: CallSummary, t: Transcript): string {
   if (late.length > 0) lines.push(...late.map((g) => `${offset(g.startTime)} - ${offset(g.endTime)}: ${LATE_TEXT}`), "");
   const notes = notesOf(detail?.summary.id === s.id ? detail : null);
   if (notes !== null) lines.push(notesText(notes), "Transcript");
-  for (const b of speakerBlocks(t.turns)) lines.push(`${speakerLabel(b.speakerName, b.kind)} (${offset(b.startTime)}): ${oneLine(b.turns.map((x) => x.text).join(" "))}`, "");
+  const breaks = rejoinBreaks(s);
+  const marks = breaks.map(b => ({ at: b.at, line: `${offset(b.at)} · ${rejoinLabel(b.gap)}` }));
+  const blocks = speakerBlocks(t.turns, breaks).map(b => ({
+    at: b.startTime, line: `${speakerLabel(b.speakerName, b.kind)} (${offset(b.startTime)}): ${oneLine(b.turns.map(x => x.text).join(" "))}`,
+  }));
+  for (const row of [...marks, ...blocks].sort((a, b) => a.at - b.at)) lines.push(row.line, "");
   return lines.join("\n").trimEnd() + "\n";
 }
 
@@ -224,7 +250,9 @@ async function downloadMarkdown(s: CallSummary, t: Transcript): Promise<void> {
   if (!reply.ok) { toast(reply.error === "offline" ? "Couldn't download: the service isn't responding" : "Couldn't download the file"); return; }
   const date = new Date(s.startedAt).toISOString().slice(0, 10);
   const safe = t.title.replace(/[\\/:*?"<>|]+/gu, " ").replace(/\s+/gu, " ").trim().slice(0, 80) || "meeting";
-  const markdown = withNotes(reply.data, notesOf(detail?.summary.id === s.id ? detail : null));
+  // The grouping-aware daemon exports the current snapshot, including whether the notes still match the transcript.
+  const markdown = s.parts || status?.mergeGapMinutes !== undefined
+    ? reply.data : withNotes(reply.data, notesOf(detail?.summary.id === s.id ? detail : null));
   const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
   const a = h("a", { href: url, download: `${date} ${safe}.md` });
   document.body.append(a);
@@ -237,6 +265,53 @@ const LATE_TEXT = "this part's audio arrived after the transcript was made and i
 
 // The stretches of the open call whose audio reached the service after its transcript was made (newer services only).
 const lateAudio = (s: CallSummary): { startTime: number; endTime: number }[] => (detail?.summary.id === s.id ? detail.lateAudio ?? [] : []);
+type RejoinBreak = NonNullable<Detail["breaks"]>[number];
+const rejoinBreaks = (s: CallSummary): RejoinBreak[] => detail?.summary.id === s.id ? detail.breaks ?? [] : [];
+
+function requestNotesButton(s: CallSummary, label: string): HTMLButtonElement {
+  const button = h("button", { class: "inline-link", type: "button" }, label);
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    const reply = await ask({ ui: "notes", ...actionTarget(s) });
+    if (!reply.ok) toast(reply.reason ?? (reply.error === "changed"
+      ? "The meeting changed. Check its recordings and try again."
+      : reply.error === "offline" ? "The recording service isn't responding." : "Couldn't request notes for this meeting."));
+    if (includesRecording(s, selected)) await refresh(true);
+    button.disabled = false;
+  });
+  return button;
+}
+
+async function changeGroup(s: CallSummary, button: HTMLButtonElement, action: "merge" | "split", id: string, previousId: string): Promise<void> {
+  const before = selected;
+  button.disabled = true;
+  const reply = await ask<{ id: string }>({ ui: "group", id, action, previousId, guard: s.guard, ...(action === "merge" && { previousGuard: s.mergePreviousGuard }) });
+  button.disabled = false;
+  if (selected !== before) return;
+  if (!reply.ok) {
+    toast(reply.reason ?? (reply.error === "offline" ? "The recording service isn't responding." : "Couldn't change this meeting. Check its recordings and try again."));
+    await refresh(true);
+    return;
+  }
+  await loadCalls();
+  if (selected !== before) return;
+  const next = reply.data.id;
+  if (selected === next) await refresh(true);
+  else {
+    history.replaceState(null, "", `#${encodeURIComponent(next)}`);
+    selectFromHash();
+  }
+}
+
+function rejoinRow(s: CallSummary, boundary: RejoinBreak, index: number): HTMLElement {
+  const previous = s.parts?.[index];
+  const later = s.parts?.[index + 1];
+  const split = previous && later && canChange(s) ? h("button", { class: "inline-link", type: "button" }, "Split here") : null;
+  if (previous && later && split) split.addEventListener("click", () => void changeGroup(
+    s, split, "split", later, previous,
+  ));
+  return h("li", { class: "rejoin-row", lang: "en" }, h("span", { class: "turn-time" }, offset(boundary.at)), rejoinLabel(boundary.gap), split);
+}
 
 function renderTranscript(s: CallSummary, t: Transcript): HTMLElement {
   const people = h("div", { class: "people" }, ...t.participants.map((p) => h("span", { class: "person" }, avatar(p.name), p.name)));
@@ -248,21 +323,27 @@ function renderTranscript(s: CallSummary, t: Transcript): HTMLElement {
   const count = h("span", { class: "count", "aria-live": "polite" });
   // The page speaks English; what was said is in the call's language (screen readers, hyphenation, fonts).
   const turns = h("ol", { class: "turns", lang: callLang(s, t) });
-  const notes = detail?.summary.id === s.id ? notesView(detail.notesState, detail.notes, { ai: status?.ai, dbId: detail.dbId, checkNow }) : null;
+  const notes = detail?.summary.id === s.id
+    ? notesView(detail.notesState, detail.notes, {
+      ai: status?.ai, dbId: s.parts ? undefined : detail.dbId, error: detail.notesError, checkNow,
+      requestGroupNotes: s.parts && canChange(s) ? (label) => requestNotesButton(s, label) : undefined,
+    }) : null;
   // Where the transcript lacks speech: what the service could not transcribe, and what reached it too late.
   const gaps = [
     ...(t.gaps ?? []).map((g) => ({ startTime: g.startTime, endTime: g.endTime, text: "this part couldn't be transcribed" })),
     ...lateAudio(s).map((g) => ({ startTime: g.startTime, endTime: g.endTime, text: LATE_TEXT })),
-  ].sort((a, b) => a.startTime - b.startTime);
+  ];
+  const breaks = rejoinBreaks(s);
 
   const fill = () => {
     const q = textQuery.trim();
     let hits = 0;
-    const rows: Node[] = [];
-    let g = 0;
+    const rows = [
+      ...breaks.map((b, i) => ({ at: b.at, node: rejoinRow(s, b, i) })),
+      ...gaps.map((g) => ({ at: g.startTime, node: gapRow(g) })),
+    ];
     // One person speaking on is one block; each piece keeps its own time as a tooltip.
-    for (const block of speakerBlocks(t.turns)) {
-      while (g < gaps.length && gaps[g]!.startTime <= block.startTime) rows.push(gapRow(gaps[g++]!));
+    for (const block of speakerBlocks(t.turns, breaks)) {
       let n = 0;
       const pieces = block.turns.flatMap((turn, i) => {
         const parts = highlight(turn.text, q);
@@ -271,17 +352,17 @@ function renderTranscript(s: CallSummary, t: Transcript): HTMLElement {
       });
       hits += n;
       const label = chatLabel(block.kind);
-      rows.push(h("li", { class: `turn${label === null ? "" : " is-chat"}${q && n === 0 ? " is-dim" : ""}` },
+      const node = h("li", { class: `turn${label === null ? "" : " is-chat"}${q && n === 0 ? " is-dim" : ""}` },
         avatar(block.speakerName),
         h("div", {},
           h("div", { class: "turn-head" },
             h("span", { class: "turn-name" }, block.speakerName),
             ...(label === null ? [] : [h("span", { class: "turn-kind" }, label)]),
             h("span", { class: "turn-time" }, offset(block.startTime))),
-          h("p", { class: "turn-text" }, ...pieces))));
+          h("p", { class: "turn-text" }, ...pieces)));
+      rows.push({ at: block.startTime, node });
     }
-    while (g < gaps.length) rows.push(gapRow(gaps[g++]!));
-    turns.replaceChildren(...rows);
+    turns.replaceChildren(...rows.sort((a, b) => a.at - b.at).map(row => row.node));
     count.textContent = q ? (hits === 0 ? "No matches" : plural(hits, "match", "matches")) : "";
     matchIndex = -1;
   };
@@ -300,7 +381,7 @@ function renderTranscript(s: CallSummary, t: Transcript): HTMLElement {
     hiddenNote(detail?.summary.id === s.id ? detail : null),
     notes,
     h("div", { class: "tools" }, h("h2", {}, "Transcript"), count, h("label", { class: "search" }, icon("search"), search)),
-    t.turns.length === 0 && gaps.length === 0 ? state("sleeping", "The transcript is empty", "No speech was recognized.") : turns);
+    t.turns.length === 0 && gaps.length === 0 && breaks.length === 0 ? state("sleeping", "The transcript is empty", "No speech was recognized.") : turns);
 }
 
 // A call the database hides (a duplicate recording, a test) is left out of the list; opened by its link, it says so.
@@ -330,7 +411,7 @@ function renderMain(): void {
       : state("hello", "Pick a meeting", "Every recorded call is in the list on the left.", [], "empty-page")));
     return;
   }
-  const fromList = calls.find((c) => c.id === selected) ?? null;
+  const fromList = listedSelection() ?? null;
   // The list is polled; the detail was fetched once. Its summary fields come from the fresher of the two.
   const summary = fromList ?? detail?.summary ?? null;
   if (detailError === "not_found" && fromList === null) {
@@ -357,11 +438,15 @@ function renderMain(): void {
     case "retrying":
       body = state("unplugged", "The first attempt didn't work",
         s.nextAttemptAt ? `Will retry ${whenLabel(s.nextAttemptAt)}.` : "Will retry a little later.",
-        [s.error ? h("p", { class: "err" }, s.error) : null, h("p", { class: "aside" }, "Don't need this call? Delete it, and the service stops trying."), deleteButton(s)]);
+        [s.error ? h("p", { class: "err" }, s.error) : null, deletable(s) ? h("p", { class: "aside" }, "Don't need this call? Delete it, and the service stops trying.") : null, deletable(s) ? deleteButton(s) : null]);
       break;
     case "failed":
-      body = state("unplugged", "Couldn't prepare the transcript", "The call's audio is saved and won't be deleted automatically.",
-        [s.error ? h("p", { class: "err" }, s.error) : null, deleteButton(s)]);
+      body = s.parts && t
+        ? state("unplugged", "Some recordings couldn't be transcribed", "The available transcript is below.", [
+          s.error ? h("p", { class: "err" }, s.error) : null, deletable(s) ? deleteButton(s) : null,
+        ])
+        : state("unplugged", "Couldn't prepare the transcript", "The call's audio is saved and won't be deleted automatically.",
+          [s.error ? h("p", { class: "err" }, s.error) : null, deletable(s) ? deleteButton(s) : null]);
       break;
     case "empty":
       body = lateAudio(s).length > 0
@@ -372,14 +457,19 @@ function renderMain(): void {
       if (t === null) body = detailError === "offline" ? state("unplugged", SERVICE_DOWN, "The transcript opens once the service is running.", [retryButton()]) : skeleton(true);
       else { body = renderTranscript(s, t); pose = "ready"; }
   }
+  const breaks = rejoinBreaks(s);
+  if (s.parts && s.status !== "ready") {
+    if (t) body = h("div", {}, body, renderTranscript(s, t));
+    else if (breaks.length) body = h("div", {}, body, h("ol", { class: "turns" }, ...breaks.map((b, i) => rejoinRow(s, b, i))));
+  }
   // A rebuild must not drop the keyboard's place in the ⋯ menu: it goes to the same control in the new heading (⋯
   // itself, or the open menu's first item).
   const onTrigger = main.querySelector(".more-btn") === document.activeElement;
-  const inMenu = main.querySelector(".more .menu")?.contains(document.activeElement) === true;
+  const focusedItem = moreItems().find(item => item === document.activeElement)?.textContent;
   main.replaceChildren(inner(renderHead(s, t, pose), body));
-  const item = moreOpen === s.id ? moreItems()[0] : undefined;
-  if (onTrigger || (inMenu && item === undefined)) main.querySelector<HTMLButtonElement>(".more-btn")?.focus();
-  else if (inMenu) item?.focus();
+  const item = moreOpen === s.id && focusedItem ? moreItems().find(button => button.textContent === focusedItem) : undefined;
+  if (onTrigger || (focusedItem && !item)) main.querySelector<HTMLButtonElement>(".more-btn")?.focus();
+  else item?.focus();
 }
 
 function skeleton(bodyOnly = false): HTMLElement {
@@ -420,14 +510,20 @@ function setMore(id: string | null, focus: boolean): void {
 }
 
 function moreMenu(s: CallSummary): HTMLElement | null {
-  if (!deletable(s)) return null; // nothing to offer while the service still works on it
+  const previous = canChange(s) && s.guard && s.mergePreviousGuard ? s.mergePrevious : undefined;
+  if (!deletable(s) && !previous) return null;
   const open = moreOpen === s.id;
   const trigger = h("button", {
     class: "icon-btn more-btn", type: "button", "aria-label": "More actions", title: "More",
     "aria-haspopup": "menu", "aria-expanded": String(open), "aria-controls": "more-menu",
   }, icon("dots"));
   const remove = h("button", { class: "menu-item is-danger", type: "button", role: "menuitem", tabindex: "-1" }, icon("trash"), "Delete meeting");
-  const menu = h("div", { class: "menu", id: "more-menu", role: "menu", "aria-label": "More actions", hidden: !open }, remove);
+  const merge = previous ? h("button", { class: "menu-item", type: "button", role: "menuitem", tabindex: "-1" }, "Merge with previous meeting") : null;
+  if (merge && previous) merge.addEventListener("click", () => {
+    setMore(null, true);
+    void changeGroup(s, merge, "merge", s.id, previous);
+  });
+  const menu = h("div", { class: "menu", id: "more-menu", role: "menu", "aria-label": "More actions", hidden: !open }, merge, deletable(s) ? remove : null);
   const wrap = h("div", { class: "more" }, trigger, menu);
   trigger.addEventListener("click", () => setMore(moreOpen === s.id ? null : s.id, true));
   wrap.addEventListener("keydown", (e) => {
@@ -454,7 +550,7 @@ function moreMenu(s: CallSummary): HTMLElement | null {
 // ---- delete ------------------------------------------------------------------------------------------------------
 
 // A call being recorded or processed is the service's to finish first; every other one can go.
-const deletable = (s: CallSummary): boolean => s.status === "ready" || s.status === "empty" || s.status === "failed" || s.status === "retrying";
+const deletable = (s: CallSummary): boolean => canChange(s) && (s.status === "ready" || s.status === "empty" || s.status === "failed" || s.status === "retrying");
 
 function deleteButton(s: CallSummary): HTMLElement {
   return h("button", { class: "btn btn-outline", type: "button", onclick: () => confirmDelete(s) }, icon("trash"), "Delete meeting");
@@ -462,6 +558,7 @@ function deleteButton(s: CallSummary): HTMLElement {
 
 // What deleting removes, as the call's state has it: a call never transcribed has only its recording.
 function deleteWhat(s: CallSummary): string {
+  if (s.parts) return `All ${s.parts.length} recordings and any transcripts and notes are removed from this computer. This can't be undone.`;
   if (s.status === "ready") return "Its recording, transcript and notes are removed from this computer. This can't be undone.";
   if (s.status === "retrying") return "Its recording is removed from this computer, and the service stops trying to transcribe it. This can't be undone.";
   return "Its recording is removed from this computer. This can't be undone.";
@@ -484,8 +581,18 @@ async function goneAfterNotFound(s: CallSummary): Promise<true | string> {
   return check.data.summary.startedAt === s.startedAt ? "unsupported" : "changed";
 }
 
-function confirmDelete(s: CallSummary): void {
-  const error = h("p", { class: "err", role: "alert", hidden: true });
+async function refreshedMembership(s: CallSummary): Promise<CallSummary | undefined> {
+  await refresh(true);
+  if (offline) return;
+  const ids = s.parts ?? [s.id];
+  const updated = ids.map(id => calls?.find(c => includesRecording(c, id))).find(Boolean);
+  if (!updated || (updated.id === s.id && updated.startedAt === s.startedAt &&
+      updated.guard?.digest === s.guard?.digest && updated.guard?.count === s.guard?.count)) return;
+  return updated;
+}
+
+function confirmDelete(s: CallSummary, changed = false): void {
+  const error = h("p", { class: "err", role: "alert", hidden: !changed }, changed ? "The meeting changed. Review the current recordings." : null);
   const cancel = h("button", { class: "btn btn-outline", type: "button", autofocus: true }, "Cancel");
   const remove = h("button", { class: "btn btn-danger", type: "button" }, icon("trash"), "Delete meeting");
   const dialog = h("dialog", { class: "confirm", "aria-labelledby": "confirm-title", "aria-describedby": "confirm-what" },
@@ -502,19 +609,28 @@ function confirmDelete(s: CallSummary): void {
     busy = true;
     cancel.disabled = remove.disabled = true;
     remove.replaceChildren(icon("spinner", "spin"), "Deleting");
-    void ask<unknown>({ ui: "delete", id: s.id, startedAt: s.startedAt }).then(async (reply) => {
-      const outcome = reply.ok ? true : reply.error === "not_found" ? await goneAfterNotFound(s) : reply.error;
+    void ask<unknown>({ ui: "delete", ...actionTarget(s) }).then(async (reply) => {
+      const outcome = reply.ok ? true : reply.error === "not_found"
+        ? (s.guard || s.parts ? "changed" : await goneAfterNotFound(s)) : reply.error;
       busy = false;
       if (outcome === true) {
         dialog.close();
-        deleted(s.id);
+        deleted(s);
         toast("Meeting deleted");
         return;
       }
-      error.textContent = deleteError(outcome);
+      error.textContent = (reply.ok ? undefined : reply.reason) ?? deleteError(outcome);
       error.hidden = false;
-      cancel.disabled = remove.disabled = false;
+      cancel.disabled = false;
+      remove.disabled = outcome === "changed";
       remove.replaceChildren(icon("trash"), "Delete meeting");
+      if (outcome === "changed") {
+        const updated = await refreshedMembership(s);
+        if (dialog.isConnected && dialog.open && updated && deletable(updated)) {
+          dialog.close();
+          confirmDelete(updated, true);
+        }
+      }
     });
   });
   document.body.append(dialog);
@@ -522,11 +638,12 @@ function confirmDelete(s: CallSummary): void {
 }
 
 // The call is gone: off the list, and the page opens the one after it (or the one before, at the end of the list).
-function deleted(id: string): void {
+function deleted(s: CallSummary): void {
+  const { id } = s;
   const shown = calls?.filter(matchesList) ?? [];
   const at = shown.findIndex((c) => c.id === id);
   if (calls) calls = calls.filter((c) => c.id !== id);
-  if (selected !== id) { render(); return; }
+  if (!includesRecording(s, selected)) { render(); return; }
   const rest = shown.filter((c) => c.id !== id);
   const next = rest[Math.min(Math.max(at, 0), rest.length - 1)] ?? null;
   history.replaceState(null, "", next === null ? location.pathname + location.search : `#${encodeURIComponent(next.id)}`);
@@ -552,18 +669,19 @@ let lastKey = "";
 function render(): void {
   renderList();
   showVersion(versionEl, offline ? null : status, render); // a service gone quiet reports no step any more
-  const key = JSON.stringify([selected, detailFor, detail?.summary, detail ? detail.transcript?.turns.length : null, detail?.notesState, detail?.notes, detail?.hidden,
-    detailError, calls?.find((c) => c.id === selected), offline, editing, calls === null, status?.language, status?.ai]);
+  const key = JSON.stringify([selected, detailFor, detail?.summary, detail?.transcript?.turns.length, detail?.notesState, detail?.notesError, detail?.notes, detail?.hidden, detail?.breaks, detail?.lateAudio,
+    detailError, listedSelection(), offline, editing, calls === null, status?.language, status?.ai, status?.mergeGapMinutes, status?.meetingGuards]);
   if (key === lastKey) return;
   lastKey = key;
   renderMain();
 }
 
 // What of a call's summary, when it changes, means the open transcript view is stale.
-const shape = (c: CallSummary | undefined): string => (c === undefined ? "" : JSON.stringify([c.status, c.title, c.turns, c.part, c.startedAt, c.nextAttemptAt]));
+const shape = (c: CallSummary | undefined): string => (c === undefined ? "" :
+  JSON.stringify([c.id, c.status, c.title, c.turns, c.part, c.parts, c.guard, c.mergePrevious, c.mergePreviousGuard, c.startedAt, c.endedAt, c.nextAttemptAt]));
 
 async function refresh(force = false): Promise<void> {
-  const prev = calls?.find((c) => c.id === selected);
+  const prev = listedSelection();
   const before = shape(prev);
   await Promise.all([loadCalls(), loadStatus()]);
   if (selected === null && calls && calls.length > 0 && !location.hash) {
@@ -573,8 +691,8 @@ async function refresh(force = false): Promise<void> {
   }
   // Rejoining in the same tab turns the open call into an earlier part (`<id>~n`) and the id into a new part: stay
   // on the call the user was reading.
-  const now = calls?.find((c) => c.id === selected);
-  if (prev !== undefined && now !== undefined && now.startedAt !== prev.startedAt) {
+  const now = listedSelection();
+  if (prev?.id === selected && now !== undefined && now.startedAt !== prev.startedAt) {
     const moved = calls!.find((c) => c.id.startsWith(`${prev.id}~`) && c.startedAt === prev.startedAt);
     if (moved) {
       history.replaceState(null, "", `#${encodeURIComponent(moved.id)}`);
@@ -583,7 +701,9 @@ async function refresh(force = false): Promise<void> {
     }
   }
   const after = shape(now);
-  if (now !== undefined && now.status === "ready" && prev !== undefined && prev.status !== "ready") readySeen.set(now.id, Date.now());
+  if (now?.status === "ready" && prev !== undefined && prev.status !== "ready") {
+    readySeen.set(now.id, Date.now());
+  }
   // A call that finished processing while it was open gets its transcript without a reload, and its notes after it.
   const stale = (before !== "" && after !== before) || detailError === "offline" || detailDue(Date.now());
   if (selected !== null && (force || stale)) await loadDetail(selected);

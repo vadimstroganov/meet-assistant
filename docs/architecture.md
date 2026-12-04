@@ -95,6 +95,12 @@ sequenceDiagram
    `short_summary`, `action_items`, `decisions`, `open_questions`, `keywords`.
 7. **Index.** The indexer embeds the call for semantic search.
 
+Each visit to a room is a recording of its own on disk and in the database. The meetings page puts recordings of the
+same room together when the next join came within `merge_gap_minutes` (20 by default) of the last leave: one meeting,
+one transcript with the rejoins marked, and notes written for the whole meeting next to the notes of each recording.
+The grouping is a view, so changing the setting, “Split here” and “Merge with previous meeting” rewrite no recording.
+Search, the CLI and the MCP tools keep addressing single recordings.
+
 The call is readable after step 5 and searchable by words at once; notes and semantic search follow, each on its
 own: a call whose notes are waiting for the AI is still indexed from its transcript and title. If a provider is down,
 the call waits at that step and everything before it is kept.

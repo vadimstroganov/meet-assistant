@@ -24,16 +24,17 @@
 // inferred from the page's other directories). db.json keeps the id, so the row stays the same when the directory is
 // renamed to `<page>~n` by a rejoin, and a second directory claiming an id another one holds is refused.
 
+import { recorderCallId } from "../recorder/parts";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { CALL_ID } from "../../extension/src/shared";
 import { chatKind } from "../core/chat";
 import { LATE_GAP, type MeetingTranscript } from "../core/transcript";
 import { meetingCodeFromLink } from "../db/index";
 import { upsertTranscript } from "../db/repository";
-import { lateAudio } from "../recorder/calls";
+import { lateAudio, pageOf, partOf, partSuffix } from "../recorder/calls";
 import { readJson, sha256File, writeJsonAtomic, type Log } from "../recorder/files";
 import { LATE_AUDIO } from "../recorder/ingest";
 import type { Transcript } from "../recorder/pipeline";
@@ -69,35 +70,7 @@ export function isTransient(error: unknown): boolean {
   return false;
 }
 
-/** The database id of a recorder call. */
-export function recorderCallId(page: string, part: number): string {
-  return part > 1 ? `meet:${page}-part${part}` : `meet:${page}`;
-}
-
-const pageOf = (name: string): string => name.replace(/~\d+$/u, "");
-// The directories of one page, oldest first: `<page>~1`, `<page>~2`, ..., then `<page>` itself (the newest part).
-const suffix = (name: string): number => {
-  const m = /~(\d+)$/u.exec(name);
-  return m === null ? Infinity : Number(m[1]);
-};
-
-/**
- * The part number of directory `name`: its part.json, else inferred from the page's directories before it (a reopen
- * cut short before part.json was written must not take part 1's id): one more than the previous directory's part, the
- * same when that one never joined a call or nobody spoke in it (its number is not used up, parts.ts continuation).
- */
-export function partOf(callsDir: string, name: string, names: readonly string[]): number {
-  const own = readJson<{ part?: unknown }>(join(callsDir, name, "part.json"))?.part;
-  if (typeof own === "number" && Number.isInteger(own) && own >= 1) return own;
-  const page = pageOf(name);
-  const siblings = names.filter((n) => pageOf(n) === page).sort((a, b) => suffix(a) - suffix(b));
-  const at = siblings.indexOf(name);
-  if (at <= 0) return 1;
-  const previous = siblings[at - 1]!;
-  const previousPart = partOf(callsDir, previous, siblings.slice(0, at));
-  const previousStatus = readJson<{ status?: unknown }>(join(callsDir, previous, "done.json"))?.status;
-  return previousStatus === "not_joined" || previousStatus === "empty" ? previousPart : previousPart + 1;
-}
+export { recorderCallId, partOf };
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 
@@ -143,6 +116,8 @@ export interface OutboxOptions {
    * replaced meanwhile): the row may be in the old file, so the call stays pending and is written again.
    */
   stillCurrent?: () => boolean;
+  /** An unfinished deletion has the first claim on this archive id. Other candidates can proceed. */
+  removalReserved?: (id: string) => boolean;
   /** Every failed ingest's error, before it is judged (the store reopens a database whose file was replaced). */
   onDbError?: (error: unknown) => void;
   log: Log;
@@ -297,7 +272,7 @@ export class Outbox {
     if (this.o.db() === null) return;
     let names: string[] = [];
     try {
-      if (existsSync(this.o.callsDir)) names = readdirSync(this.o.callsDir).filter((name) => CALL_ID.test(name));
+      names = this.directoryNames();
     } catch (error) {
       this.o.log(`outbox cannot read ${this.o.callsDir}: ${String(error)}`);
       return;
@@ -306,10 +281,15 @@ export class Outbox {
     // Which directory holds which id: a second one claiming it is refused instead of overwriting that call's row. When
     // two db.json name the same id, the older directory of the page (`~1` before `~2` before the page itself) keeps it.
     const owners = new Map<string, string>();
-    const oldestFirst = [...candidates].sort((a, b) => suffix(a.name) - suffix(b.name));
+    const oldestFirst = [...candidates].sort((a, b) => partSuffix(a.name) - partSuffix(b.name));
     for (const c of oldestFirst) if (typeof c.db.id === "string" && !owners.has(c.db.id)) owners.set(c.db.id, c.name);
     const counts: OutboxCounts = { pending: 0, failed: 0 };
-    for (const c of candidates) {
+    for (const candidate of candidates) {
+      if (!lstatSync(candidate.dir, { throwIfNoEntry: false })?.isDirectory()) continue;
+      // The pass yields between recordings. Use the current marker for both the hash check and the ingest.
+      const marker = readJson<DbFile>(join(candidate.dir, "db.json"));
+      if (marker?.skipped === true) continue;
+      const c = { ...candidate, db: typeof marker === "object" && marker !== null && !Array.isArray(marker) ? marker : {} };
       const hash = this.hashOf(c.dir);
       if (c.db.hash !== undefined && c.db.hash === hash && (c.db.late ?? null) === this.lateOf(c.dir).key) {
         const failed = typeof c.db.error === "string";
@@ -348,7 +328,7 @@ export class Outbox {
     const cleared: string[] = [];
     let names: string[] = [];
     try {
-      if (existsSync(this.o.callsDir)) names = readdirSync(this.o.callsDir).filter((name) => CALL_ID.test(name));
+      names = this.directoryNames();
     } catch (error) {
       this.o.log(`outbox cannot read ${this.o.callsDir}: ${String(error)}`);
     }
@@ -368,12 +348,16 @@ export class Outbox {
     return cleared;
   }
 
+  private directoryNames(): string[] {
+    if (!existsSync(this.o.callsDir)) return [];
+    return readdirSync(this.o.callsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && CALL_ID.test(entry.name)).map((entry) => entry.name);
+  }
+
   private ingest(db: Database, c: Candidate, names: readonly string[], owners: Map<string, string>): "ok" | "retry" | "failed" | "gone" {
     // The pass yields between calls: a rejoin may have renamed this directory to `<page>~n` and started a fresh one
     // under its name since the candidates were read. Checked again here, with no await from here to the writes.
     if (readJson<{ status?: unknown }>(join(c.dir, "done.json"))?.status !== "published") return "gone";
-    const now = readJson<DbFile>(join(c.dir, "db.json"));
-    if (typeof now === "object" && now !== null && !Array.isArray(now)) c = { ...c, db: now };
     let id = typeof c.db.id === "string" ? c.db.id : null;
     let hash: string | null = null;
     const late = this.lateOf(c.dir);
@@ -383,6 +367,7 @@ export class Outbox {
       if (read === null) throw new PermanentIngestError("published without transcript.json");
       hash = createHash("sha256").update(read.text).digest("hex");
       id ??= recorderCallId(pageOf(c.name), partOf(this.o.callsDir, c.name, names));
+      if (this.o.removalReserved?.(id)) return "retry";
       const owner = owners.get(id);
       if (owner !== undefined && owner !== c.name) throw new PermanentIngestError(`${id} already belongs to ${owner}`);
       const debug = readJson<{ callStartMs?: unknown; callEndMs?: unknown; noAudio?: unknown }>(join(c.dir, "debug.json"));

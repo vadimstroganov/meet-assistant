@@ -8,6 +8,7 @@ import { createBuildAnswer } from "../../src/recorder/build-answer";
 import { Disk } from "../../src/recorder/disk";
 import { ExtensionTracker, FLUSH_EVERY_MS } from "../../src/recorder/extension-tracker";
 import { Ingest } from "../../src/recorder/ingest";
+import { deletionProblems, recoverRemovals } from "../../src/recorder/remove";
 import { serviceProof } from "../../src/recorder/secret";
 import { BUILD_HEADER } from "../../src/recorder/wire-contract";
 
@@ -69,7 +70,7 @@ test("GET /v2/status: disk, whether a key is configured, and what is being finis
   const r = await get(app(), "/v2/status");
   expect(r.status).toBe(200);
   const status = (await r.json()) as ServiceStatus;
-  expect(status).toEqual({ disk: { free: 3e9, total: 494e9, state: "low" }, apiKey: true, finishing: { current: "page-2", queued: 2 } });
+  expect(status).toEqual({ meetingGuards: 1, mergeGapMinutes: 20, disk: { free: 3e9, total: 494e9, state: "low" }, apiKey: true, finishing: { current: "page-2", queued: 2 } });
 });
 
 test("GET /v2/status needs the bearer, like everything but /v2/hello", async () => {
@@ -77,6 +78,22 @@ test("GET /v2/status needs the bearer, like everything but /v2/hello", async () 
   expect((await get(app(), "/v2/status", "wrong")).status).toBe(401);
   const hello = await get(app(), "/v2/hello?nonce=0123456789abcdef", null);
   expect(await hello.json()).toEqual({ proof: serviceProof("s3cret", "0123456789abcdef") });
+});
+
+test("status exposes a failed deletion recovery and clears it after a successful retry", async () => {
+  const callsDir = join(root, "deletion-status");
+  const stage = join(callsDir, ".deleting-blocked");
+  mkdirSync(stage, { recursive: true });
+  const journal = join(stage, "delete.json");
+  writeFileSync(journal, "{");
+  const ingest = new Ingest({ callsDir, disk: { critical: () => false }, log: () => {} });
+  const handler = app({ callsDir, ingest, statusExtras: () => ({ deletionProblems: deletionProblems(callsDir) }) });
+  recoverRemovals(callsDir, () => {}, ingest);
+  expect((await (await get(handler, "/v2/status")).json()).deletionProblems)
+    .toEqual([expect.stringContaining("Invalid deletion journal")]);
+  rmSync(journal);
+  recoverRemovals(callsDir, () => {}, ingest, false);
+  expect((await (await get(handler, "/v2/status")).json()).deletionProblems).toEqual([]);
 });
 
 test("every route, hello included, answers only a request that names the loopback origin with this port", async () => {
@@ -99,7 +116,7 @@ test("no key, nothing being finished, a volume that cannot be measured", async (
   const callsDir = join(root, "calls");
   const disk = new Disk({ path: callsDir, low: 5e9, critical: 1e9, log: () => {}, statfs: () => { throw new Error("EIO"); } });
   const r = await get(app({ config: () => ({ apiKey: null, selfName: "" }), disk, finishing: () => ({ current: null, queued: [] }) }), "/v2/status");
-  expect(await r.json()).toEqual({ disk: null, apiKey: false, finishing: { current: null, queued: 0 } });
+  expect(await r.json()).toEqual({ meetingGuards: 1, mergeGapMinutes: 20, disk: null, apiKey: false, finishing: { current: null, queued: 0 } });
   const blank = await get(app({ config: () => ({ apiKey: "", selfName: "" }) }), "/v2/status");
   expect(((await blank.json()) as ServiceStatus).apiKey).toBe(false);
 });

@@ -21,27 +21,12 @@ import iconTranslate from "@phosphor-icons/core/assets/bold/translate-bold.svg" 
 import iconCaret from "@phosphor-icons/core/assets/bold/caret-down-bold.svg" with { type: "text" };
 import iconTrash from "@phosphor-icons/core/assets/bold/trash-bold.svg" with { type: "text" };
 import iconDots from "@phosphor-icons/core/assets/bold/dots-three-bold.svg" with { type: "text" };
-import { DEFAULT_LANGUAGE, LANGUAGES, callLanguage, type AiStatus, type ServiceStatus, type UiError, type UpdateInstallReply } from "../src/shared";
+import { DEFAULT_LANGUAGE, LANGUAGES, callLanguage, type AiStatus, type CallSummary, type ServiceStatus, type UiReply, type UpdateInstallReply } from "../src/shared";
 
 // ---- contract (see the service and relay) --------------------------------------------------------------------------
 
-export type CallStatus = "recording" | "processing" | "retrying" | "ready" | "failed" | "empty";
-
-export interface CallSummary {
-  id: string;
-  part: number;
-  title: string;
-  code: string | null;
-  startedAt: number;
-  endedAt: number | null;
-  durationMs: number | null;
-  status: CallStatus;
-  participants: string[];
-  turns: number;
-  language?: string; // only when not the default
-  nextAttemptAt?: number;
-  error?: string;
-}
+export type { CallSummary } from "../src/shared";
+export type CallStatus = CallSummary["status"];
 
 export interface Turn { index: number; text: string; speakerId: number; speakerName: string; startTime: number; endTime: number; via?: string }
 export interface Transcript {
@@ -86,7 +71,7 @@ export interface CaptureHealth {
 export type { AiStatus, CallNotes, NotesState, ServiceStatus } from "../src/shared";
 export interface ServiceReply { state: "ok" | "offline"; build: string; status?: ServiceStatus | null; stuckReload?: boolean }
 
-export type Reply<T> = { ok: true; data: T } | { ok: false; error: UiError };
+export type Reply<T> = UiReply<T>;
 
 // ---- messaging -----------------------------------------------------------------------------------------------------
 

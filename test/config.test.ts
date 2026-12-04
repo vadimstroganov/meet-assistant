@@ -58,7 +58,7 @@ test("every documented key is in the key table exactly once, with a distinct env
     "claude_config_dir", "claude_effort", "claude_model", "claude_path", "codex_effort", "codex_home", "codex_model", "codex_path",
     "db_path", "deepinfra_api_key", "embed_api_key", "embed_base_url", "embed_dim", "embed_max_batch", "embed_model",
     "embed_provider", "extension_dir", "extension_key", "language", "llm_api_key", "llm_base_url", "llm_model", "llm_provider",
-    "llm_timeout_ms", "output_language", "port", "self_name", "stt_api_key", "stt_base_url", "stt_model", "stt_provider",
+    "llm_timeout_ms", "merge_gap_minutes", "output_language", "port", "self_name", "stt_api_key", "stt_base_url", "stt_model", "stt_provider",
     "summary_prompt_path", "update_token", "voyage_api_key",
   ]);
   for (const retired of ["transcript_provider", "files_dir", "fireflies_api_key", "webhook_url", "promise_user_name"]) {
@@ -431,4 +431,13 @@ test("config.example.json holds only known keys with valid values", () => {
     expect(known.has(key)).toBe(true);
     expect(validateConfigValue(key, value)).toBeNull();
   }
+});
+
+test("the rejoin window is live, accepts zero and warns on invalid values", () => {
+  expect(load().cfg.mergeGapMinutes).toBe(20);
+  expect(load({ files: file({ merge_gap_minutes: 30 }), env: { MEET_ASSISTANT_MERGE_GAP_MINUTES: "0" } }).cfg.mergeGapMinutes).toBe(0);
+  const invalid = load({ files: file({ merge_gap_minutes: 2.5 }) }).cfg;
+  expect(invalid.mergeGapMinutes).toBe(20);
+  expect(invalid.warnings.join("\n")).toContain("merge_gap_minutes");
+  expect(CONFIG_KEYS.find(k => k.key === "merge_gap_minutes")?.applies).toBe("live");
 });

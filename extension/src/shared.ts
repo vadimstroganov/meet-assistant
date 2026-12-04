@@ -186,7 +186,19 @@ export interface BadgeControl { control: "badge"; state: BadgeState; problem: Ca
 export type TabRequest =
   | { ui: "tab.state" } | { ui: "tab.record"; on: boolean } | { ui: "tab.title"; title: string } | { ui: "tab.language"; language: string };
 
-// One recorded call as the service lists it.
+export interface MembershipGuard {
+  count: number;
+  digest: string;
+}
+
+export function validMembershipGuard(value: unknown): value is MembershipGuard {
+  if (typeof value !== "object" || value === null) return false;
+  const { count, digest } = value as Partial<MembershipGuard>;
+  return typeof count === "number" && Number.isSafeInteger(count) && count > 0 &&
+    typeof digest === "string" && /^[a-f0-9]{64}$/u.test(digest);
+}
+
+// One meeting as the service lists it. A meeting with rejoins uses its first recording's id.
 export interface CallSummary {
   id: string;
   part: number;
@@ -201,6 +213,10 @@ export interface CallSummary {
   language?: string; // the call's language, only when it is not the default
   nextAttemptAt?: number;
   error?: string;
+  parts?: string[]; // the group's ordered recording ids, including its first
+  guard?: MembershipGuard;
+  mergePreviousGuard?: MembershipGuard;
+  mergePrevious?: string; // the preceding recording id, when a merge is available
 }
 
 // GET /v2/status (bearer). Disk states: low below 5 GB free, critical below 1 GB (then pcm and events get 507).
@@ -213,6 +229,11 @@ export interface ServiceStatus extends ServiceStatusExtras {
 }
 
 export interface ServiceStatusExtras {
+  mergeGapMinutes?: number; // live grouping window
+  groupNotesActivationWarning?: string;
+  meetingGuards?: 1; // identity-based membership guards
+  /** Staged deletions that could not be completed or rolled back. */
+  deletionProblems?: string[];
   /** The running daemon's version (package.json). */
   version?: string;
   /**
@@ -303,8 +324,8 @@ export type UpdateInstallReply = { state: "started"; step: UpdateProgress["step"
 // ---- a call's AI notes, shown above its transcript -----------------------------------------------------------------
 
 /** ready: notes for the current transcript; pending: queued; updating: the transcript changed, new notes queued;
- *  off: AI notes are turned off; failed: gave up (a retry from the page resets it). */
-export type NotesState = "ready" | "pending" | "updating" | "off" | "failed";
+ *  unwritten: historical whole-meeting notes awaiting an explicit request; off: AI notes are turned off; failed: gave up (a retry from the page resets it). */
+export type NotesState = "unwritten" | "ready" | "pending" | "updating" | "off" | "failed";
 
 export interface CallNotes {
   overview: string;
@@ -329,8 +350,10 @@ export interface CallDetail<T = unknown> {
   transcript: T | null;
   dbId?: string;
   notesState?: NotesState;
+  notesError?: string;
   notes?: CallNotes | null;
   hidden?: { reason: string | null; duplicateOf: string | null };
+  breaks?: { at: number; gap: number }[]; // rejoin offset and seconds spent outside the call
   /**
    * Stretches of a finished call (seconds from its start, as the transcript's gaps) whose audio reached the service
    * only after the transcript was made (a tab's backlog after a long outage): they are not in it. Absent when none.
@@ -346,12 +369,17 @@ export const BLOCK_PAUSE_S = 30;
  * them. A chat message (via "chat" / "chat_private") is a block of its own: a message is a unit, and it never joins the
  * speech around it. Turns without a `via` (transcripts from before) group as speech.
  */
-export function speakerBlocks<T extends { speakerName: string; startTime: number; endTime: number; via?: string }>(turns: T[]): { speakerName: string; startTime: number; endTime: number; kind: ChatKind | null; turns: T[] }[] {
+export function speakerBlocks<T extends { speakerName: string; startTime: number; endTime: number; via?: string }>(
+  turns: T[], breaks: readonly { at: number }[] = [],
+): { speakerName: string; startTime: number; endTime: number; kind: ChatKind | null; turns: T[] }[] {
   const out: { speakerName: string; startTime: number; endTime: number; kind: ChatKind | null; turns: T[] }[] = [];
+  let boundary = 0;
   for (const turn of turns) {
+    const afterBreak = boundary < breaks.length && breaks[boundary]!.at <= turn.startTime;
+    while (boundary < breaks.length && breaks[boundary]!.at <= turn.startTime) boundary++;
     const kind = chatKind(turn.via);
     const last = out.at(-1);
-    if (last && kind === null && last.kind === null && last.speakerName === turn.speakerName && turn.startTime - last.endTime <= BLOCK_PAUSE_S) {
+    if (!afterBreak && last && kind === null && last.kind === null && last.speakerName === turn.speakerName && turn.startTime - last.endTime <= BLOCK_PAUSE_S) {
       last.turns.push(turn);
       last.endTime = Math.max(last.endTime, turn.endTime);
     } else out.push({ speakerName: turn.speakerName, startTime: turn.startTime, endTime: turn.endTime, kind, turns: [turn] });
@@ -359,19 +387,32 @@ export function speakerBlocks<T extends { speakerName: string; startTime: number
   return out;
 }
 
+export function rejoinLabel(gap: number): string {
+  if (gap <= 0) return "Rejoined";
+  if (gap < 1) return "Rejoined in under 1 sec";
+  if (gap < 60) return `Rejoined after ${Math.floor(gap)} sec`;
+  const minutes = Math.floor(gap / 60);
+  if (minutes < 60) return `Rejoined after ${minutes} min`;
+  const hours = `${Math.floor(minutes / 60)} hr`;
+  return `Rejoined after ${hours}${minutes % 60 ? ` ${minutes % 60} min` : ""}`;
+}
+
 // Extension pages -> worker. Content scripts are refused.
+type MeetingGuard = { id: string; startedAt?: number; guard?: MembershipGuard };
 export type UiRequest =
   | { ui: "service" }
   | { ui: "calls"; limit?: number }
   | { ui: "call"; id: string }
   | { ui: "markdown"; id: string }
-  | { ui: "rename"; id: string; title: string }
-  | { ui: "delete"; id: string; startedAt?: number }
+  | ({ ui: "rename"; title: string } & MeetingGuard)
+  | ({ ui: "delete" } & MeetingGuard)
+  | ({ ui: "notes" } & MeetingGuard)
+  | ({ ui: "group"; previousId: string; previousGuard?: MembershipGuard; action: "split" | "merge" } & MeetingGuard)
   | { ui: "update" };
 // `busy`: the service will not do it now (a call being recorded or processed cannot be deleted). `changed`: the call
 // at that id is another one now (the tab joined again and the call it was moved to an earlier part).
 export type UiError = "offline" | "not_found" | "bad_request" | "busy" | "changed" | "failed";
-export type UiReply<T = unknown> = { ok: true; data: T } | { ok: false; error: UiError };
+export type UiReply<T = unknown> = { ok: true; data: T } | { ok: false; error: UiError; reason?: string };
 
 export function isPageMessage(value: unknown): value is PageMessage {
   if (typeof value !== "object" || value === null) return false;

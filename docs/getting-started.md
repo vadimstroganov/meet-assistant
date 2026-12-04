@@ -104,6 +104,9 @@ was removed.
 - **All meetings** opens the meetings page: every call with its notes and transcript, text search, copy and Markdown
   export. The ⋯ menu at the end of a meeting's title has “Delete meeting”, which removes the recording, the transcript
   and the notes from the computer.
+- **Rejoins.** Leaving a call and rejoining the same room within 20 minutes shows one meeting, with each rejoin
+  marked in its transcript and notes written for the whole meeting. “Split here” at a rejoin makes two meetings of it,
+  and “Merge with previous meeting” joins two that were kept apart. The window is the `merge_gap_minutes` setting.
 - **Claude Code and Codex.** Ask in plain words: "what did we agree with design on Tuesday?", "which action items
   from this week's standups are mine?". The assistant finds the calls through the [MCP tools](mcp.md).
 - **Tell the participants** that the call is recorded.

@@ -25,10 +25,12 @@ const realNow = Date.now;
 Date.now = () => realNow() + skew;
 
 // The service: down until a test starts it; proves the secret "t" like the real one; a bearer for everything else.
-const service = { up: false, build: "b", language: "ru" as string | undefined, calls: [] as unknown[], deleteStatus: 200 };
+const service = { up: false, build: "b", language: "ru" as string | undefined, calls: [] as unknown[], deleteStatus: 200, guarded: true, writeStatus: 200, writeError: "" };
 const deleted: string[] = []; // the calls the worker asked the service to delete
 const starts: (string | null)[] = []; // the start each delete named
-const requests: { path: string; headers: Record<string, string> }[] = [];
+const deleteQueries: URLSearchParams[] = [];
+const meetingWrites: { route: string; body: unknown }[] = [];
+const requests: { path: string; search: string; headers: Record<string, string> }[] = [];
 // What the worker has asked of the stub and not had answered yet (fetch, storage), and when it last asked.
 let busy = 0;
 let lastCall = 0;
@@ -47,23 +49,33 @@ function tracked<A extends unknown[], R>(fn: (...args: A) => Promise<R>): (...ar
 async function fakeFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const url = new URL(String(input));
   const headers = Object.fromEntries(new Headers(init.headers).entries());
-  requests.push({ path: url.pathname, headers });
+  requests.push({ path: url.pathname, search: url.search, headers });
   if (!service.up) throw new TypeError("connection refused");
   if (url.pathname === "/v2/hello") {
     return Response.json({ proof: createHmac("sha256", "t").update(`gmc2:${url.searchParams.get("nonce")}`).digest("hex") });
   }
   if (headers.authorization !== "Bearer t") return new Response("unauthorized", { status: 401 });
   if (url.pathname === "/v2/build") return Response.json({ build: service.build });
-  if (url.pathname === "/v2/status") return Response.json({ disk: null, apiKey: true, finishing: { current: null, queued: 0 }, language: service.language });
+  if (url.pathname === "/v2/status") return Response.json({ disk: null, apiKey: true, finishing: { current: null, queued: 0 }, language: service.language, ...(service.guarded && { meetingGuards: 1 }) });
   if (url.pathname === "/v2/calls") return Response.json({ calls: service.calls });
+  if (!service.guarded && url.pathname.startsWith("/v2/guarded/")) return new Response("not found", { status: 404 });
+  const path = url.pathname.replace("/v2/guarded/", "/v2/");
+  if (init.method === "POST" && (path === "/v2/group" || path === "/v2/notes" || path.endsWith("/title"))) {
+    meetingWrites.push({ route: url.pathname, body: JSON.parse(String(init.body)) });
+    if (service.writeStatus !== 200) return Response.json({ error: service.writeError }, { status: service.writeStatus });
+    return Response.json({ id: "page~1" });
+  }
   if (init.method === "POST" && url.pathname === "/v2/ai/resume") return Response.json({ ok: true, ai: { provider: "claude", state: "paused", message: "Claude is not logged in" } });
-  if (init.method === "DELETE" && url.pathname.startsWith("/v2/calls/")) {
-    const id = decodeURIComponent(url.pathname.slice("/v2/calls/".length));
+  if (init.method === "DELETE" && path.startsWith("/v2/calls/")) {
+    const id = decodeURIComponent(path.slice("/v2/calls/".length));
     starts.push(url.searchParams.get("startedAt"));
+    deleteQueries.push(url.searchParams);
     if (service.deleteStatus !== 200) return new Response("refused", { status: service.deleteStatus });
     deleted.push(id);
     return Response.json({ removed: [id] });
   }
+  if (path === "/v2/calls/page/markdown") return new Response("# Design review\n");
+  if (path === "/v2/calls/page") return Response.json({ summary: { id: "page" }, transcript: null });
   return new Response("not found", { status: 404 });
 }
 
@@ -123,8 +135,8 @@ async function tick(): Promise<void> {
   await until(() => requests.length > before);
   for (let quiet = 0; quiet < 5; await sleep(10)) quiet = busy === 0 && performance.now() - lastCall > 30 ? quiet + 1 : 0;
 }
-const ask = (message: Record<string, unknown>) => new Promise<any>((resolve) => {
-  on.message!(message, { id: "ext", url: "chrome-extension://ext/popup.html" }, resolve);
+const ask = (message: Record<string, unknown>, page = "popup.html") => new Promise<any>((resolve) => {
+  on.message!(message, { id: "ext", url: `chrome-extension://ext/${page}` }, resolve);
 });
 
 const texts = (tabId: number) => drawn.filter((d) => d.tabId === tabId).map((d) => d.text);
@@ -297,4 +309,71 @@ test("a page's \"check AI notes now\" goes to the service as POST /v2/ai/resume,
   const sent = requests.slice(before).filter((r) => r.path === "/v2/ai/resume");
   expect(sent).toHaveLength(1);
   expect(sent[0]!.headers.authorization).toBe("Bearer t");
+});
+
+test("the worker validates and forwards group actions with fixed-size identity guards", async () => {
+  const up = service.up;
+  service.up = true;
+  const before = meetingWrites.length;
+  const first = "page~1", later = "other-page", startedAt = 1234;
+  const guard = { count: 2, digest: "a".repeat(64) };
+  try {
+    expect(await ask({ ui: "group", id: later, previousId: "../page", guard, action: "merge" }, "meetings.html")).toEqual({ ok: false, error: "bad_request" });
+    expect(await ask({ ui: "notes", id: first, guard: { ...guard, digest: "short" } }, "meetings.html")).toEqual({ ok: false, error: "bad_request" });
+    expect((await ask({ ui: "group", id: later, previousId: first, guard, action: "split" }, "meetings.html")).ok).toBe(true);
+    expect((await ask({ ui: "notes", id: first, startedAt, guard }, "meetings.html")).ok).toBe(true);
+    expect((await ask({ ui: "rename", id: first, startedAt, guard, title: "Design review" }, "meetings.html")).ok).toBe(true);
+    expect(meetingWrites.slice(before)).toEqual([
+      { route: "/v2/guarded/group", body: { id: later, previousId: first, guard, action: "split" } },
+      { route: "/v2/guarded/notes", body: { id: first, startedAt, guard } },
+      { route: "/v2/guarded/calls/page~1/title", body: { title: "Design review", startedAt, guard } },
+    ]);
+    expect((await ask({ ui: "delete", id: first, startedAt, guard }, "meetings.html")).ok).toBe(true);
+    expect(Object.fromEntries(deleteQueries.at(-1)!)).toEqual({ startedAt: "1234", count: "2", digest: guard.digest });
+  } finally { service.up = up; }
+});
+
+test("a rollback never retries a guarded write on a legacy route", async () => {
+  const up = service.up;
+  service.up = true;
+  service.guarded = false;
+  const before = deleted.length;
+  const guard = { count: 2, digest: "a".repeat(64) };
+  try {
+    expect(await ask({ ui: "delete", id: "page~1", guard }, "meetings.html")).toEqual({ ok: false, error: "changed" });
+    expect(deleted).toHaveLength(before);
+    expect((await ask({ ui: "delete", id: "page~1" }, "meetings.html")).ok).toBe(true);
+  } finally { service.up = up; service.guarded = true; }
+});
+
+test("grouped reads opt in only while the service advertises membership guards", async () => {
+  const before = { ...service };
+  service.up = true;
+  try {
+    for (const guarded of [true, false]) {
+      service.guarded = guarded;
+      const at = requests.length;
+      for (const ui of ["calls", "call", "markdown"]) expect((await ask({ ui, id: "page" })).ok).toBe(true);
+      await tick();
+      const reads = requests.slice(at).filter(r => r.path.startsWith("/v2/calls"));
+      expect(reads.length).toBeGreaterThanOrEqual(4);
+      expect(reads.every(r => new URLSearchParams(r.search).get("groups") === (guarded ? "1" : null))).toBe(true);
+    }
+  } finally { Object.assign(service, before); }
+});
+
+test("guarded refusals preserve membership changes and service reasons without retrying", async () => {
+  const before = { ...service };
+  service.up = service.guarded = true;
+  const guard = { count: 2, digest: "a".repeat(64) };
+  try {
+    for (const [status, error] of [[412, "changed"], [404, "changed"], [409, "busy"]] as const) {
+      service.writeStatus = status;
+      service.writeError = "The meeting changed.";
+      const at = meetingWrites.length;
+      const reply = await ask({ ui: "notes", id: "page", guard });
+      expect(reply).toEqual({ ok: false, error, ...(status !== 404 && { reason: service.writeError }) });
+      expect(meetingWrites.slice(at)).toEqual([{ route: "/v2/guarded/notes", body: { id: "page", guard } }]);
+    }
+  } finally { Object.assign(service, before); }
 });

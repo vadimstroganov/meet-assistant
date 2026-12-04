@@ -58,12 +58,14 @@ import { recorderPaths, type RecorderPaths } from "../recorder/paths";
 import { HEARTBEAT_MS, InstanceLock, type InstanceLockOptions, type InstanceOwner, type StandbyEntry } from "../recorder/instance";
 import { loadSecret } from "../recorder/secret";
 import { startRecorder, type HttpState, type Recorder, type RecorderTiming } from "../recorder/service";
-import { deleteCalls, duplicatesOf } from "../core/queries";
+import { deletionStore } from "../recorder/removal-store";
 import { SttMonitor, type ProbeResult, type SttKeyState } from "../recorder/stt/monitor";
 import type { SttSettings } from "../recorder/stt/provider";
 import { ROUTES } from "../recorder/wire-contract";
 import { startStore, type StoreOptions } from "../store/index";
 import { hiddenCalls } from "../store/hidden";
+import { activateGroupNotes, groupActivationWarning } from "../recorder/group-notes";
+import { authorizeFinishedGroupNotes } from "./group-summaries";
 import { readNotes } from "../store/notes";
 import { updateTitle } from "../store/title";
 import { VERSION } from "../version";
@@ -103,6 +105,9 @@ export interface DaemonContext {
   build: string | null;
   /** Set by startStore; a placeholder that reports "starting" before that. */
   store: StoreHandle;
+  wakeGroupNotes?: () => void;
+  groupNotesOffReason?: () => string | null;
+  checkGroupNotesOff?: () => Promise<string | null>;
   /** Adds a part to /v2/status (merged into ServiceStatusExtras; later parts win on the same field). */
   addStatus(part: () => Partial<ServiceStatusExtras>): void;
   /** Registers `METHOD /v2/...` on the recorder's server (the recorder's routes always win). */
@@ -214,7 +219,7 @@ export function statusExtras(cfg: Config, sttKey?: SttKeyState): ServiceStatusEx
 
 /** What the recorder needs from the configuration, read for every request and call: only the selected provider's key. */
 export function recorderConfig(cfg: Config): FinishConfig {
-  return { selfName: cfg.selfName ?? "", language: cfg.language, apiKey: sttApiKey(cfg), stt: sttSettings(cfg) };
+  return { selfName: cfg.selfName ?? "", language: cfg.language, apiKey: sttApiKey(cfg), stt: sttSettings(cfg), mergeGapMinutes: cfg.mergeGapMinutes };
 }
 
 // ---- proxies ------------------------------------------------------------------------------------------------------
@@ -450,6 +455,14 @@ function composeDaemon(
   });
 
   const startedAt = new Date().toISOString();
+  let activationWarning: string | null;
+  try {
+    activateGroupNotes(paths.stateDir, Date.parse(startedAt));
+    activationWarning = groupActivationWarning(paths.stateDir);
+  } catch (error) {
+    log(`could not persist whole-meeting notes activation: ${String(error)}`);
+    activationWarning = "The daemon could not persist the whole-meeting notes activation file.";
+  }
   const writeState = (http: HttpState): void => {
     try {
       mkdirSync(paths.stateDir, { recursive: true });
@@ -473,14 +486,22 @@ function composeDaemon(
     childEntry: opts.childEntry,
     env,
     childEnv: () => pipelineChildEnv(config(), started),
-    statusExtras: () => statusExtras(config(), monitor.keyState()),
+    statusExtras: () => ({ ...statusExtras(config(), monitor.keyState()),
+      ...(activationWarning && { groupNotesActivationWarning: activationWarning }),
+    }),
     extensions: registry,
     // No store hook replaced the placeholder: no database at all, so no notes ("off"); a store still opening: unknown.
     notes: (dbId) => readNotes(store().db(), dbId, config().llmProvider === "none", store() !== PENDING_STORE),
+    groupNotesOffReason: () => config().llmProvider === "none" ? "AI notes are off (llm_provider is none)"
+      : ctx?.groupNotesOffReason?.() ?? null,
+    checkGroupNotesOff: async () => config().llmProvider === "none" ? "AI notes are off (llm_provider is none)"
+      : await ctx?.checkGroupNotesOff?.() ?? null,
+    onGroupChanged: () => ctx?.wakeGroupNotes?.(),
+    onFinished: (dir, rt) => authorizeFinishedGroupNotes(where.callsDir, dir, rt, () => hiddenCalls(store().db()), Date.now()),
     hidden: () => hiddenCalls(store().db()),
     callStore: () => {
       const db = store().db();
-      return db === null ? null : { duplicatesOf: (id) => duplicatesOf(db, id), deleteCalls: (ids) => deleteCalls(db, ids) };
+      return db === null ? null : deletionStore(db);
     },
     onRetitled: (dir, title) => {
       const db = store().db();
@@ -496,6 +517,7 @@ function composeDaemon(
     },
     onRecorded: (_page, _dir, status) => {
       if (status === "published") store().wake?.();
+      ctx?.wakeGroupNotes?.();
     },
     onAccountError: (reason) => monitor.refused(reason),
     onSweep: () => monitor.check(),
@@ -531,6 +553,7 @@ function composeDaemon(
     const cfg = reloadConfig();
     monitor.check();
     startWhenConfigured();
+    context.wakeGroupNotes?.();
     const error = reader.error();
     return Response.json({ ok: error === null, error, warnings: error === null ? cfg.warnings : [] });
   });

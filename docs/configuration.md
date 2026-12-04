@@ -61,6 +61,7 @@ by reloading the extension in `chrome://extensions`.
 | `extension_dir` | `<data>/extension` | extension | the folder Chrome loads the extension from (absolute) |
 | `extension_key` | `true` | extension | include the fixed manifest key, which gives the extension the same id on every machine |
 | `db_path` | `<data>/calls.db` | restart | the SQLite file |
+| `merge_gap_minutes` | `20` | live | rejoining the same Meet room within this many minutes of leaving it shows one meeting; `0` turns the automatic grouping off |
 
 ### AI notes
 

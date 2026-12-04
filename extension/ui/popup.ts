@@ -7,7 +7,7 @@
 
 import {
   aiCheckButton, aiCheckState, ask, askTab, autoCapture, avatar, capitalize, checkAiNow, chip, clock, command, durationLabel, h, icon, mascot, meetingsUrl,
-  showVersion, timer, whenLabel,
+  plural, showVersion, timer, whenLabel,
   type CallSummary, type CaptureProblem, type Pose, type ServiceReply, type ServiceStatus, type TabState,
 } from "./shared";
 import { noteRows, noteText, serviceNote, type Note } from "./warnings";
@@ -368,7 +368,7 @@ function renderRecent(): void {
   const crowded = !inCall && ((m.action !== undefined && long >= 2) || tall >= 4);
   const rows = crowded ? 0 : Math.max(1, 3 - tall);
   recent.replaceChildren(...calls.slice(0, rows).map((c) => {
-    const sub = [capitalize(whenLabel(c.startedAt)), durationLabel(c.durationMs)].filter(Boolean).join(" · ");
+    const sub = [capitalize(whenLabel(c.startedAt)), durationLabel(c.durationMs), c.parts && plural(c.parts.length, "recording", "recordings")].filter(Boolean).join(" · ");
     return h("li", {},
       h("button", { class: "row", type: "button", onclick: () => openMeetings(c.id), title: c.title },
         h("span", { class: "row-text" }, h("span", { class: "row-title" }, c.title), h("span", { class: "row-sub" }, sub)),

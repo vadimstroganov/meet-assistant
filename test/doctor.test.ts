@@ -1,10 +1,16 @@
 import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import {
-  chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, mkdirSync, readFileSync, mkdtempSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { parseArgs } from "../src/cli/args";
+import { makeDoctorCommand } from "../src/cli/commands/doctor";
+import { daemonChecks } from "../src/install/checks";
+import { resolvePaths } from "../src/paths";
+import { activateGroupNotes } from "../src/recorder/group-notes";
+import { cliDeps, noDaemon, seams } from "./lifecycle/cli-helpers";
 import { OWNER_FILE } from "../src/install/lock";
 import type { Config } from "../src/config";
 import { CURRENT_SCHEMA_VERSION, migrate, openDb } from "../src/db";
@@ -657,3 +663,38 @@ test("runDoctor remains read-only and routes every new filesystem touch through 
     expect(inspectedDirectories).toEqual([]);
     expect(after).toBe(before);
   }));
+
+test("doctor reports the daemon's whole-meeting activation warning", () => {
+  const checks = daemonChecks({ disk: null, apiKey: false, finishing: { current: null, queued: 0 },
+    groupNotesActivationWarning: "The daemon repaired an invalid whole-meeting notes activation file." }, 0);
+  expect(checks.find(check => check.name === "whole-meeting notes")).toMatchObject({
+    ok: false, fatal: false, detail: expect.stringContaining("repaired"),
+  });
+});
+
+test("offline doctor reports invalid and repaired activation markers without changing them", async () => {
+  const home = mkdtempSync(join(tmpdir(), "meet-group-notes-doctor-"));
+  const env = { MEET_ASSISTANT_HOME: join(home, "data"), MEET_ASSISTANT_CONFIG_DIR: join(home, "config") };
+  const paths = resolvePaths(env, home);
+  const now = () => new Date("2026-09-26T10:00:00Z");
+  const db = openDb(":memory:");
+  migrate(db);
+  try {
+    mkdirSync(paths.stateDir, { recursive: true });
+    const marker = join(paths.stateDir, "group-notes-activation.json");
+    writeFileSync(marker, "{broken");
+    for (const repaired of [false, true]) {
+      if (repaired) activateGroupNotes(paths.stateDir, now().getTime());
+      const before = readFileSync(marker, "utf8");
+      const c = cliDeps(env, home, { now, openDbReadonly: () => db });
+      const command = makeDoctorCommand(seams({ fetch: noDaemon, run: async () => { throw new Error("Unexpected process invocation"); } }));
+      await command.run(parseArgs(["doctor"], command.booleanFlags), c.deps);
+      expect(c.out.join("\n")).toContain("whole-meeting notes");
+      expect(c.out.join("\n")).toContain(repaired ? "repaired" : "unreadable or invalid");
+      expect(readFileSync(marker, "utf8")).toBe(before);
+    }
+  } finally {
+    db.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

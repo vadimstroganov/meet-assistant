@@ -82,7 +82,19 @@ let status: Record<string, unknown> = { disk: null, apiKey: true, finishing: { c
 // What the service answers to a delete: done (the call leaves the list), or the error given here.
 let deleteError: string | null = null;
 let offlineCalls = false; // the service stops answering
-const deletes: { id: string; startedAt?: number }[] = [];
+const deletes: { id: string; startedAt?: number; guard?: { count: number; digest: string } }[] = [];
+const groupRequests: unknown[] = [];
+const notesRequests: unknown[] = [];
+const renames: unknown[] = [];
+let changeBoundary: ((action: string) => string) | undefined;
+let staleAction: string | null = null;
+let onStaleAction: (() => void) | undefined;
+function membershipChanged(action: string): boolean {
+  if (staleAction !== action) return false;
+  staleAction = null;
+  onStaleAction?.();
+  return true;
+}
 // What the service answers to "check AI notes now" (POST /v2/ai/resume); the test holds it to see the page wait.
 let aiResume: () => Promise<unknown> = async () => ({ ok: true, data: { ok: true } });
 let aiChecks = 0;
@@ -92,19 +104,40 @@ const markdown = "# Итоги недели\n\n- Date: 2026-09-26T09:00:00.000Z\
     id: "test",
     getURL: (p: string) => `/${p}`,
     getManifest: () => ({ version: "0.9.4" }),
-    sendMessage: async (m: { ui: string; id?: string }) => {
+    sendMessage: async (m: { ui: string; id?: string; guard?: { count: number; digest: string }; action?: string; title?: string }) => {
       if (m.ui === "service") return { ok: true, data: { state: "ok", build: "test", status: structuredClone(status) } };
       if (m.ui === "calls") return offlineCalls ? { ok: false, error: "offline" } : { ok: true, data: structuredClone(calls) }; // fresh objects, as from JSON
       if (m.ui === "call") {
-        const s = calls.find((c) => c.id === m.id) ?? offList.find((c) => c.id === m.id)!;
+        const s = calls.find((c) => c.id === m.id || (c as { parts?: string[] }).parts?.includes(m.id ?? "")) ?? offList.find((c) => c.id === m.id)!;
+        if (!s) return { ok: false, error: "not_found" };
         fetched[s.id] = (fetched[s.id] ?? 0) + 1;
         const t = s.id === "chat-call" ? chatTranscript(s.title) : s.status === "ready" ? transcript(s.id, s.id === "english-call" ? "en" : "ru", s.title) : null;
         return { ok: true, data: { summary: structuredClone(s), transcript: t, ...structuredClone(extra[s.id]) } };
       }
       if (m.ui === "markdown") return { ok: true, data: markdown };
+      if (m.ui === "group" && changeBoundary) {
+        groupRequests.push(m);
+        if (membershipChanged(m.ui)) return { ok: false, error: "changed" };
+        return { ok: true, data: { id: changeBoundary(m.action!) } };
+      }
+      if (m.ui === "notes") {
+        notesRequests.push(m);
+        if (membershipChanged(m.ui)) return { ok: false, error: "changed" };
+        Object.assign(extra[m.id!], { notesState: "pending" });
+        return { ok: true, data: { ok: true } };
+      }
+      if (m.ui === "rename") {
+        renames.push(m);
+        if (membershipChanged(m.ui)) return { ok: false, error: "changed" };
+        const call = calls.find((c) => c.id === m.id)!;
+        Object.assign(call, { title: m.title });
+        const stored = extra[call.id]?.transcript;
+        if (typeof stored === "object" && stored !== null) Object.assign(stored, { title: m.title });
+        return { ok: true, data: structuredClone(call) };
+      }
       if (m.ui === "ai.resume") { aiChecks++; return aiResume(); }
       if (m.ui === "delete") {
-        deletes.push({ id: m.id!, startedAt: (m as { startedAt?: number }).startedAt });
+        deletes.push({ id: m.id!, startedAt: (m as { startedAt?: number }).startedAt, ...(m.guard && { guard: m.guard }) });
         if (deleteError !== null) return { ok: false, error: deleteError };
         calls.splice(calls.findIndex((c) => c.id === m.id), 1);
         return { ok: true, data: { removed: [m.id] } };
@@ -527,4 +560,230 @@ test("a chat message is a row of its own with a badge; the copied text labels it
   ([...doc.querySelectorAll(".actions button")] as HTMLButtonElement[]).find((b) => b.textContent === "Copy text")!.click();
   await until(() => copied.includes("Design sync"));
   expect(copied).toContain("Anna Test (00:01): Look at the mockup.\n\nAnna Test (chat) (00:05): https://example.com/mockup\n\nAnna Test (00:08): Second column.\n\nBoris Test (private chat) (00:12): only for you / and this line\n");
+});
+
+function groupFixture(suffix = "") {
+  const startedAt = now - 7_200_000;
+  const first = summary("group-first" + suffix, "Design review" + suffix, { startedAt, endedAt: startedAt + 2_000, durationMs: 2_000, turns: 1 });
+  const later = summary("group-later" + suffix, "Design review rejoin" + suffix, { startedAt: startedAt + 20_000, endedAt: startedAt + 42_000, durationMs: 22_000 });
+  const parts = [first.id, later.id];
+  const guard = { count: 2, digest: "a".repeat(64) };
+  const firstGuard = { count: 1, digest: "b".repeat(64) };
+  const laterGuard = { count: 1, digest: "c".repeat(64) };
+  const grouped = { ...first, endedAt: later.endedAt, durationMs: 24_000, turns: 2, parts, guard };
+  const oldStatus = status;
+  status = { ...status, meetingGuards: 1 };
+  const t = transcript(first.id, "en", first.title);
+  t.turns.push({ ...t.turns[0]!, index: 1, startTime: 21, endTime: 22, text: "After the rejoin." });
+  const fields = { transcript: t, breaks: [{ at: 20, gap: 18 }], notesState: "unwritten" };
+  calls.push(grouped);
+  extra[first.id] = fields;
+  return { first, later, grouped, fields, parts, guard, firstGuard, laterGuard, cleanup: () => {
+    status = oldStatus;
+    for (const call of [first, later, grouped]) {
+      const index = calls.findIndex((c) => c === call);
+      if (index >= 0) calls.splice(index, 1);
+    }
+    delete extra[first.id];
+  } };
+}
+
+test("a member link shows the group's transcript and the rejoin separates even nearby speech by the same person", async () => {
+  const g = groupFixture();
+  try {
+    const main = await open(g.later.id, g.first.title);
+    const rows = [...main.querySelectorAll(".turns > li")];
+    expect(rows.map(row => row.className)).toEqual(["turn", "rejoin-row", "turn"]);
+    expect(rows[1]?.textContent).toContain("Rejoined after 18 sec");
+    const listed = await until(() => item(g.first.title));
+    expect(listed.getAttribute("aria-current")).toBe("true");
+    expect(item(g.first.title)?.textContent).toContain("2 recordings");
+    expect(item(g.later.title)).toBeUndefined();
+    ([...main.querySelectorAll(".actions button")] as HTMLButtonElement[]).find(b => b.textContent === "Copy text")!.click();
+    await until(() => copied.includes("After the rejoin."));
+    expect(copied).toContain("Anna Test (00:01): Let us start.\n\n00:20 · Rejoined after 18 sec\n\nAnna Test (00:21): After the rejoin.");
+  } finally { g.cleanup(); }
+});
+
+test("split and merge send the boundary and open the meeting containing the rejoin", async () => {
+  const g = groupFixture();
+  changeBoundary = (action) => {
+    if (action === "split") {
+      calls.splice(calls.indexOf(g.grouped), 1, g.first, Object.assign(g.later, { mergePrevious: g.first.id, guard: g.laterGuard, mergePreviousGuard: g.firstGuard }));
+      delete extra[g.first.id];
+      return g.later.id;
+    }
+    calls.splice(calls.indexOf(g.first), 2, g.grouped);
+    extra[g.first.id] = g.fields;
+    return g.first.id;
+  };
+  try {
+    const main = await open(g.first.id, g.first.title);
+    main.querySelector<HTMLButtonElement>(".rejoin-row button")!.click();
+    await until(() => main.querySelector(".title")?.textContent === g.later.title);
+    expect(location.hash).toBe("#group-later");
+    expect(groupRequests.at(-1)).toEqual({ ui: "group", action: "split", id: g.later.id, previousId: g.first.id, guard: g.guard });
+    main.querySelector<HTMLButtonElement>('.head [aria-label="More actions"]')!.click();
+    expect(doc.activeElement?.textContent).toBe("Merge with previous meeting");
+    (doc.activeElement as HTMLButtonElement).click();
+    await until(() => main.querySelector(".rejoin-row"));
+    expect(location.hash).toBe("#group-first");
+    expect(groupRequests.at(-1)).toEqual({ ui: "group", action: "merge", id: g.later.id, previousId: g.first.id, guard: g.laterGuard, previousGuard: g.firstGuard });
+    expect(item(g.later.title)).toBeUndefined();
+  } finally { changeBoundary = undefined; g.cleanup(); }
+});
+
+test.each([["unwritten", "Write notes"], ["failed", "Try again"]])("%s group notes can be requested for the confirmed members", async (notesState, label) => {
+  const g = groupFixture();
+  extra[g.first.id] = { ...g.fields, notesState };
+  try {
+    await open("english-call", "Partner sync");
+    const main = await open(g.first.id, g.first.title);
+    const button = [...main.querySelectorAll<HTMLButtonElement>(".notes-state button")].find(b => b.textContent === label)!;
+    button.click();
+    await until(() => main.querySelector(".notes-state.is-pending"));
+    expect(notesRequests.at(-1)).toEqual({ ui: "notes", id: g.first.id, startedAt: g.first.startedAt, guard: g.guard });
+  } finally { g.cleanup(); }
+});
+
+test("rename and delete carry the displayed group membership", async () => {
+  const g = groupFixture();
+  try {
+    const main = await open(g.first.id, g.first.title);
+    main.querySelector<HTMLButtonElement>('[aria-label="Rename meeting"]')!.click();
+    const input = main.querySelector<HTMLInputElement>(".title-input")!;
+    input.value = "Renamed review";
+    input.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter" }) as unknown as Event);
+    await until(() => main.querySelector(".title")?.textContent === "Renamed review");
+    expect(renames.at(-1)).toEqual({ ui: "rename", id: g.first.id, title: "Renamed review", startedAt: g.first.startedAt, guard: g.guard });
+    deleteFromMenu();
+    const dialog = doc.querySelector<HTMLDialogElement>("dialog.confirm")!;
+    expect(dialog.textContent).toContain("All 2 recordings");
+    dialog.querySelector<HTMLButtonElement>(".btn-danger")!.click();
+    await until(() => !doc.querySelector("dialog.confirm"));
+    expect(deletes.at(-1)).toEqual({ id: g.first.id, startedAt: g.first.startedAt, guard: g.guard });
+  } finally { g.cleanup(); }
+});
+
+test("a group download uses the daemon's current notes snapshot", async () => {
+  const g = groupFixture();
+  extra[g.first.id] = { ...g.fields, notesState: "ready", notes };
+  const count = blobs.length;
+  try {
+    await open("english-call", "Partner sync");
+    const main = await open(g.first.id, g.first.title);
+    expect(main.querySelector(".notes-summary")?.textContent).toBe(notes.short_summary);
+    [...main.querySelectorAll<HTMLButtonElement>(".actions button")].find(b => b.textContent === "Download .md")!.click();
+    await until(() => blobs.length > count);
+    // The exported snapshot can omit notes after a rejoin the page has not seen yet.
+    expect(await blobs.at(-1)!.text()).toBe(markdown);
+  } finally { g.cleanup(); }
+});
+
+test.each(["not_found", "changed"])("stale delete (%s) replaces the confirmation with the surviving members and their count", async (refusal) => {
+  const g = groupFixture("-stale");
+  const survivor = { ...g.later, parts: [g.later.id, "group-third"],
+    guard: { count: 2, digest: "b".repeat(64) } };
+  Object.assign(g.grouped, { parts: [...g.parts, "group-third"], guard: { count: 3, digest: "a".repeat(64) } });
+  const oldStatus = status;
+  status = { ...status, meetingGuards: 1 };
+  try {
+    await open("english-call", "Partner sync");
+    await open(g.first.id, g.first.title);
+    deleteFromMenu();
+    const dialog = doc.querySelector<HTMLDialogElement>("dialog.confirm")!;
+    expect(dialog.textContent).toContain("All 3 recordings");
+    calls.splice(calls.indexOf(g.grouped), 1, survivor);
+    // Previous tests leave toast text in the DOM after it fades.
+    doc.getElementById("toast")!.textContent = "";
+    deleteError = refusal;
+    const sent = deletes.length;
+    dialog.querySelector<HTMLButtonElement>(".btn-danger")!.click();
+    await until(() => doc.querySelector("dialog.confirm")?.textContent?.includes("All 2 recordings"));
+    expect(doc.querySelector("dialog.confirm")?.textContent).toContain(survivor.title);
+    expect(doc.getElementById("toast")?.textContent).not.toBe("Meeting deleted");
+    expect(doc.querySelector<HTMLButtonElement>("dialog.confirm .btn-danger")?.disabled).toBe(false);
+    expect(deletes).toHaveLength(sent + 1); // Refreshing never confirms the new membership on its own.
+    deleteError = null;
+    doc.querySelector<HTMLButtonElement>("dialog.confirm .btn-danger")!.click();
+    await until(() => !doc.querySelector("dialog.confirm"));
+    expect(deletes.at(-1)).toEqual({ id: survivor.id, startedAt: survivor.startedAt, guard: survivor.guard });
+  } finally {
+    doc.querySelector<HTMLDialogElement>("dialog.confirm")?.close();
+    deleteError = null;
+    status = oldStatus;
+    if (calls.includes(survivor)) calls.splice(calls.indexOf(survivor), 1);
+    g.cleanup();
+  }
+});
+
+test("group rename describes the first recording as the source of the meeting title", async () => {
+  const g = groupFixture("-rename");
+  try {
+    const main = await open(g.first.id, g.first.title);
+    main.querySelector<HTMLButtonElement>('[aria-label="Rename meeting"]')!.click();
+    expect(main.querySelector(".head")?.textContent).toContain("The meeting uses the title of its first recording.");
+  } finally {
+    doc.querySelector<HTMLInputElement>(".title-input")?.dispatchEvent(
+      new win.KeyboardEvent("keydown", { key: "Escape" }) as unknown as Event);
+    g.cleanup();
+  }
+});
+
+test("historical group notes show the effective off reason instead of a write action", async () => {
+  const g = groupFixture("-off");
+  status = { ...status, ai: { provider: "auto", state: "off", message: "Neither Claude Code nor Codex is installed." } };
+  try {
+    await open("english-call", "Partner sync");
+    const main = await open(g.first.id, g.first.title);
+    const reason = await until(() => [...main.querySelectorAll(".notes-state p")].find(p => p.textContent?.includes("Neither Claude Code nor Codex")));
+    expect(reason.textContent).toBe("Neither Claude Code nor Codex is installed.");
+    expect(main.querySelector(".notes-state button")).toBeNull();
+  } finally { g.cleanup(); }
+});
+
+test("a grouped preview without identity guards offers only read actions", async () => {
+  const g = groupFixture("-preview");
+  Object.assign(g.grouped, { guard: undefined });
+  delete status.meetingGuards;
+  try {
+    await open("english-call", "Partner sync");
+    const main = await open(g.first.id, g.first.title);
+    expect(Boolean(main.querySelector('[aria-label="Rename meeting"]'))).toBe(false);
+    expect(Boolean(main.querySelector('[aria-label="More actions"]'))).toBe(false);
+    expect(Boolean(main.querySelector(".rejoin-row button"))).toBe(false);
+    expect(Boolean(main.querySelector(".notes-state button"))).toBe(false);
+  } finally { g.cleanup(); }
+});
+
+test.each(["rename", "notes", "group"])("%s refreshes changed membership before the user tries again", async (action) => {
+  const g = groupFixture(`-${action}-changed`);
+  const nextGuard = { count: 3, digest: "d".repeat(64) };
+  const sent = action === "rename" ? renames : action === "notes" ? notesRequests : groupRequests;
+  const before = sent.length;
+  staleAction = action;
+  onStaleAction = () => Object.assign(g.grouped, { parts: [...g.parts, "group-third"], guard: nextGuard });
+  changeBoundary = () => g.first.id;
+  try {
+    await open("english-call", "Partner sync");
+    const main = await open(g.first.id, g.first.title);
+    const click = () => {
+      if (action === "rename") {
+        main.querySelector<HTMLButtonElement>('[aria-label="Rename meeting"]')!.click();
+        const input = main.querySelector<HTMLInputElement>(".title-input")!;
+        input.value = "Confirmed review";
+        input.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter" }) as unknown as Event);
+      } else if (action === "notes") main.querySelector<HTMLButtonElement>(".notes-state button")!.click();
+      else main.querySelector<HTMLButtonElement>(".rejoin-row button")!.click();
+    };
+    click();
+    await until(() => main.querySelector(".head .meta")?.textContent?.includes("3 recordings"));
+    expect(sent).toHaveLength(before + 1);
+    expect((sent.at(-1) as { guard: unknown }).guard).toEqual(g.guard);
+    click();
+    await until(() => sent.length === before + 2);
+    expect((sent.at(-1) as { guard: unknown }).guard).toEqual(nextGuard);
+    if (action === "rename") await until(() => main.querySelector(".title")?.textContent === "Confirmed review");
+    if (action === "notes") await until(() => main.querySelector(".notes-state.is-pending"));
+  } finally { staleAction = null; onStaleAction = undefined; changeBoundary = undefined; g.cleanup(); }
 });

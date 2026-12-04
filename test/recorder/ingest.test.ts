@@ -23,6 +23,23 @@ const index = (dir: string, key: string) => readFileSync(join(dir, `${key}.jsonl
 const size = (path: string) => statSync(path).size;
 const reply = async (r: Response) => [r.status, await r.text()];
 
+test("ingest creates a fresh recording ID and retains it on same-tab rejoin", async () => {
+  const { callsDir, ingest } = ingestIn("recording-id");
+  const dir = join(callsDir, "page-1");
+  const id = (path: string) => JSON.parse(readFileSync(join(path, "recording-id.json"), "utf8")).id;
+  const joinCall = (t: number) => ingest.handleEvent({ page: "page-1", t, name: "call.joined", data: { code: "abc-defg-hij" } });
+  expect((await joinCall(1_000)).status).toBe(200);
+  const first = id(dir);
+  expect(first).toMatch(/^[a-f\d-]{36}$/u);
+  expect(ingest.handlePcm(meta(), pcm(1, -1, 2, -2)).status).toBe(200);
+  expect(id(dir)).toBe(first);
+  writeFileSync(join(dir, "done.json"), JSON.stringify({ status: "published", part: 1 }));
+  expect((await joinCall(60_000)).status).toBe(200);
+  expect(id(dir + "~1")).toBe(first);
+  expect(id(dir)).not.toBe(first);
+});
+
+
 test("a batch with sound appends its bytes and one index line with its offset", async () => {
   const { callsDir, ingest } = ingestIn("normal");
   const dir = join(callsDir, "page-1");
@@ -491,7 +508,7 @@ test("a stream whose audio was compressed or deleted gets nothing more: silence 
   expect(index(dir, "source-2")).toHaveLength(1);
   expect(await reply(ingest.handleEvent({ page: "page-1", t: 60_000, name: "call.joined", data: { code: "abc-defg-hij" } }))).toEqual([200, "ok"]);
   expect(existsSync(join(`${dir}~1`, "audio-pruned.json"))).toBe(true);
-  expect(readdirSync(dir).sort()).toEqual(["events.jsonl", "part.json"]);
+  expect(readdirSync(dir).sort()).toEqual(["events.jsonl", "part.json", "recording-id.json"]);
 });
 
 test("a call's next part (after a night asleep, past the longest part): its batches and events, then it takes the page's place", async () => {
@@ -515,10 +532,15 @@ test("a call's next part (after a night asleep, past the longest part): its batc
   await ok(event(9500, "roster", { names: ["Vadim Test", "Anna Test"] }));
   writeFileSync(join(dir, "done.json"), JSON.stringify({ status: "empty", part: 1 })); // what record() writes before the swap
 
+  const originalIdentity = readFileSync(join(dir, "recording-id.json"), "utf8");
   const prepared = ingest.prepareNext("page-1", { at: 2000, from: 9000, byJoin: true }, { part: 1, status: "empty" });
+  const nextIdentity = readFileSync(join(prepared.dir, "recording-id.json"), "utf8");
+  expect(nextIdentity).not.toBe(originalIdentity);
   expect(prepared).toMatchObject({ page: "page-1", dir: join(dir, ".next-part"), part: 1 }); // an empty part keeps its number
   expect(["mix-3", "self-1", "source-2"].map((key) => index(dir, key).length)).toEqual([2, 3, 2]); // untouched
   expect(ingest.continueWith(prepared)).toBe(`${dir}~1`);
+  expect(readFileSync(join(`${dir}~1`, "recording-id.json"), "utf8")).toBe(originalIdentity);
+  expect(readFileSync(join(dir, "recording-id.json"), "utf8")).toBe(nextIdentity);
   expect(readdirSync(`${dir}~1`)).not.toContain(".next-part");
   expect(JSON.parse(readFileSync(join(dir, "part.json"), "utf8"))).toEqual({ part: 1, previous: "page-1~1" });
   expect(readFileSync(join(dir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l).name)).toEqual(["meet.device", "call.joined", "roster"]);

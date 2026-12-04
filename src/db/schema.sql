@@ -4,6 +4,7 @@
 --   promises_pushed_at, promises_error (inert since v9: nothing reads or writes them),
 --   v9: source, language, meeting_code, hidden, hidden_reason, duplicate_of, transcript_hash, summary_hash,
 --       summary_attempts, summary_next_at, summary_error_kind, summary_usage, gaps
+--   v11: summary_redo, summarized_redo
 -- sentences.kind (v10) is in the CREATE TABLE below for fresh databases and ALTER-added to older tables by migrate().
 -- fireflies_created_at holds any source's creation time (MeetingTranscript.sourceCreatedAt). Columns are never
 -- dropped or renamed in the release that stops using them: an older version must still run on a newer schema.
@@ -115,7 +116,7 @@ CREATE TRIGGER IF NOT EXISTS calls_fts_ad AFTER DELETE ON calls BEGIN
   DELETE FROM calls_fts WHERE call_id = old.id;
 END;
 
-CREATE TRIGGER IF NOT EXISTS calls_fts_au AFTER UPDATE ON calls BEGIN
+CREATE TRIGGER IF NOT EXISTS calls_fts_au AFTER UPDATE OF id, title, overview, short_summary, action_items, summary_json ON calls BEGIN
   DELETE FROM calls_fts WHERE call_id = old.id;
   INSERT INTO calls_fts(call_id, content)
   VALUES (new.id, coalesce(new.title,'')||' '||coalesce(new.overview,'')||' '||coalesce(new.short_summary,'')||' '||coalesce(new.action_items,'')||' '||coalesce(new.summary_json,''));

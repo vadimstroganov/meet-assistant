@@ -73,7 +73,7 @@ export const RETRY_DELAYS_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3600_000, 6
 export const ACCOUNT_WAIT_MS = RETRY_DELAYS_MS.at(-1)!;
 
 /** What a finish reads from the configuration: the key of the configured STT provider only, and which provider. */
-export interface FinishConfig { selfName: string; language: string; apiKey: string | null; stt?: SttSettings }
+export interface FinishConfig { mergeGapMinutes?: number; selfName: string; language: string; apiKey: string | null; stt?: SttSettings }
 
 /**
  * attempts.json: the retry schedule of a call that is not finished yet. `n`: attempts so far; `refused`: how many of
@@ -186,6 +186,7 @@ export class Finisher {
     log: Log;
     compress?: (dir: string) => void; // a finished call's audio to lossless FLAC (compress.ts), in the background
     /** Told after done.json was written (the daemon wakes the store's outbox for a published call). Never throws here. */
+    onFinished?: (dir: string) => void;
     onRecorded?: (page: string, dir: string, status: PipelineResult["status"]) => void;
     /** Told when the STT provider refused the key or the balance (the daemon's STT monitor, stt/monitor.ts). */
     onAccountError?: (reason: string) => void;
@@ -433,6 +434,10 @@ export class Finisher {
       this.o.log(`could not queue ${page} for compression: ${String(error)}`);
     }
     this.o.log(`finished ${page}: ${result.status}, ${result.transcript?.turns.length ?? 0} turns in ${Date.now() - started} ms`);
+    if (result.status === "published" || result.status === "empty") {
+      try { this.o.onFinished?.(at); }
+      catch (error) { this.o.log(`after publishing ${page}: ${String(error)}`); }
+    }
     try {
       this.o.onRecorded?.(page, at, result.status);
     } catch (error) {

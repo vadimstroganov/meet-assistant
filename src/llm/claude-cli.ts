@@ -12,7 +12,7 @@ import {
 } from "../summarize/schema";
 import { classifyErrorText, classifyFailure, failureOf } from "./classify";
 import { buildChildEnv } from "./env";
-import { claudeFallbackModel, paidModelProblem } from "./models";
+import { claudeFallbackModel, paidModelProblem, runWithModelFallback, type DeferredModelFallback } from "./models";
 import { runChild as defaultRunChild, type ChildResult, type RunChild } from "./process";
 
 export interface ClaudeCliOpts {
@@ -31,6 +31,8 @@ export interface ClaudeCliOpts {
 }
 
 export interface CliProviderDeps {
+  /** Shared by successive providers in the daemon, which checks current configuration on each pass. */
+  deferredFallback?: DeferredModelFallback;
   run: RunChild;
   now: () => Date;
   /** The environment the child's neutral variables come from. */
@@ -154,6 +156,7 @@ export function envelopeUsage(env: ClaudeEnvelope, measuredMs: number): SummaryU
 type Structured = { ok: true; value: unknown; model: string | null; usage: SummaryUsage } | SummaryFailure;
 
 export class ClaudeCliProvider implements AiProvider {
+  readonly managesAttempts = true as const;
   readonly name = "claude" as const;
 
   constructor(readonly opts: ClaudeCliOpts, private readonly deps: CliProviderDeps = defaultCliDeps()) {}
@@ -223,13 +226,13 @@ export class ClaudeCliProvider implements AiProvider {
   }
 
   /** One `claude -p` run with a schema; the value is the raw structured_output. */
-  async call(prompt: string, schema: unknown, model: string, effort: string, timeoutMs: number, callId: string | null): Promise<Structured> {
+  async call(prompt: string, schema: unknown, model: string, effort: string, timeoutMs: number, callId: string | null, internalFallback = true): Promise<Structured> {
     const fallback = claudeFallbackModel(model);
     const args = [
       "-p",
       "--output-format", "json",
       "--model", model,
-      ...(fallback ? ["--fallback-model", fallback] : []),
+      ...(internalFallback && fallback ? ["--fallback-model", fallback] : []),
       "--effort", effort,
       "--safe-mode",
       "--no-session-persistence",
@@ -272,21 +275,25 @@ export class ClaudeCliProvider implements AiProvider {
     if (!checked.ok) return checked.failure;
     const effort = req.effort ?? this.opts.effort;
     const timeoutMs = adaptiveTimeoutMs(req.transcriptChars, this.opts.timeoutMs);
-    let res = await this.call(req.prompt, SUMMARY_SCHEMA, this.opts.model, effort, timeoutMs, req.callId ?? null);
-    const fallback = claudeFallbackModel(this.opts.model);
-    if (!res.ok && res.kind === "model_unavailable" && fallback !== null) {
-      res = await this.call(req.prompt, SUMMARY_SCHEMA, fallback, effort, timeoutMs, req.callId ?? null);
-    }
-    if (!res.ok) return res;
-    const summary = decodeSummary(res.value);
-    if (summary === null) return summaryFailure("claude returned output that does not match the summary schema", "output_invalid");
-    return { ok: true, summary, model: res.model, usage: res.usage };
+    const ask = async (model: string): Promise<SummaryResult> => {
+      const res = await this.call(req.prompt, SUMMARY_SCHEMA, model, effort, timeoutMs, req.callId ?? null, !req.beforeAttempt);
+      if (!res.ok) return res;
+      const summary = decodeSummary(res.value);
+      if (summary === null) return summaryFailure("claude returned output that does not match the summary schema", "output_invalid");
+      return { ok: true, summary, model: res.model, usage: res.usage };
+    };
+    return runWithModelFallback({
+      key: JSON.stringify([this.configKey, checked.version, checked.identity]), primary: this.opts.model,
+      fallback: claudeFallbackModel(this.opts.model) ?? undefined, beforeAttempt: req.beforeAttempt,
+      deferred: this.deps.deferredFallback, fallbackOnOverload: !!req.beforeAttempt, run: ask,
+    });
   }
 
-  async probe(): Promise<{ ok: true } | SummaryFailure> {
+  async probe(beforeAttempt?: () => void): Promise<{ ok: true } | SummaryFailure> {
     const checked = await this.check();
     if (!checked.ok) return checked.failure;
-    const res = await this.call(PROBE_PROMPT, PROBE_SCHEMA, this.opts.model, "low", PROBE_TIMEOUT_MS, null);
+    beforeAttempt?.();
+    const res = await this.call(PROBE_PROMPT, PROBE_SCHEMA, this.opts.model, "low", PROBE_TIMEOUT_MS, null, !beforeAttempt);
     return res.ok ? { ok: true } : res;
   }
 }

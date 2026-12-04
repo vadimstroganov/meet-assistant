@@ -6,7 +6,7 @@ import type { ChatKind } from "../core/chat";
 import SCHEMA_SQL from "./schema.sql" with { type: "text" };
 
 // Kept as a literal on one line: release tooling reads it from the source text.
-export const CURRENT_SCHEMA_VERSION = 10;
+export const CURRENT_SCHEMA_VERSION = 12;
 
 /** How long an opener waits for another connection's lock by default: commands may wait. */
 export const DEFAULT_BUSY_TIMEOUT_MS = 5000;
@@ -94,6 +94,11 @@ export const ADDED_CALL_COLUMNS: readonly { name: string; decl: string }[] = [
   { name: "summary_error_kind", decl: "TEXT" }, // SummaryFailureKind of the last failure
   { name: "summary_usage", decl: "TEXT" }, // JSON: tokens, duration of the last summary
   { name: "gaps", decl: "TEXT" }, // JSON: stretches the recorder could not transcribe
+  // v11
+  { name: "summary_redo", decl: "TEXT" }, // reserved transcript revision
+  { name: "summarized_redo", decl: "TEXT" }, // reserved notes revision
+  // v12
+  { name: "deletion_token", decl: "TEXT" }, // distinguishes a deleted row from a new row under the same id
 ];
 
 /**
@@ -184,6 +189,7 @@ function migrateSteps(db: Database, log: (line: string) => void): MigrateResult 
     return { from: before, to: before, newer: true };
   }
 
+  if (before < 12) db.exec("DROP TRIGGER IF EXISTS calls_fts_au");
   db.exec(SCHEMA_SQL);
 
   // Add missing `calls` columns (a no-op once present).
@@ -281,6 +287,22 @@ function migrateSteps(db: Database, log: (line: string) => void): MigrateResult 
     if (!columnsOf(db, "sentences").has("kind")) db.exec("ALTER TABLE sentences ADD COLUMN kind TEXT");
     db.exec("PRAGMA user_version = 10");
   }
+  if (version < 11) db.exec("PRAGMA user_version = 11"); // the revision columns are added by ADDED_CALL_COLUMNS
+  if (version < 12) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS archive_identity (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        token TEXT NOT NULL
+      );
+      INSERT OR IGNORE INTO archive_identity (id, token) VALUES (1, lower(hex(randomblob(16))));
+      CREATE TRIGGER IF NOT EXISTS calls_deletion_token AFTER INSERT ON calls
+      BEGIN
+        UPDATE calls SET deletion_token = lower(hex(randomblob(16))) WHERE id = new.id;
+      END;
+      UPDATE calls SET deletion_token = lower(hex(randomblob(16))) WHERE deletion_token IS NULL;
+      PRAGMA user_version = 12;
+    `);
+  }
   return { from: before, to: CURRENT_SCHEMA_VERSION, newer: false };
 }
 
@@ -313,6 +335,8 @@ export interface CallRow {
   duplicate_of: string | null;
   transcript_hash: string | null;
   summary_hash: string | null;
+  summary_redo: string | null;
+  summarized_redo: string | null;
   summary_attempts: number;
   summary_next_at: string | null;
   summary_error_kind: string | null;

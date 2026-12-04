@@ -15,6 +15,7 @@ Symptoms in the order they actually happen, with the cause and the page that exp
 | everyone but you is `Speaker 1` | Meet did not say who was speaking: see [Names](#speakers-are-not-named) |
 | semantic search returns nothing, results carry `degraded: true` | the embedding key is rejected, or the index was built by another model |
 | a query about a real topic returns an empty result | the relevance floor dropped everything, or the call is not indexed yet |
+| one meeting shows up as two, or two as one | the rejoin came outside (or inside) the `merge_gap_minutes` window: use “Merge with previous meeting” or “Split here” on the meetings page |
 | `status` says updates stopped | the service cannot read the release repository: see [Private mirrors](lifecycle.md#private-mirrors) |
 | `status` says a version did not start and was reverted | the release was bad on this machine; the previous one runs and the bad one is blocked |
 

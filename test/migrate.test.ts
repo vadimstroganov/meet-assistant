@@ -164,13 +164,49 @@ const V9_COLUMNS = [
   "source", "language", "meeting_code", "hidden", "hidden_reason", "duplicate_of", "transcript_hash", "summary_hash",
   "summary_attempts", "summary_next_at", "summary_error_kind", "summary_usage", "gaps",
 ];
+const ADDED_FROM_V8 = [...V9_COLUMNS, "summary_redo", "summarized_redo", "deletion_token"];
 const columns = (db: Database, table: string) => (db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
+
+test.each([10, 11])("v%d upgrades to v12 with stable archive and row identities and inert revision columns", (version) => {
+  const db = openDb(":memory:");
+  try {
+    migrate(db);
+    db.exec("DROP TRIGGER calls_deletion_token; DROP TABLE archive_identity; ALTER TABLE calls DROP COLUMN deletion_token;");
+    if (version === 10) db.exec("ALTER TABLE calls DROP COLUMN summarized_redo; ALTER TABLE calls DROP COLUMN summary_redo;");
+    db.exec(`PRAGMA user_version = ${version}`);
+    db.exec("INSERT INTO calls (id, title) VALUES ('old', 'Original title')");
+    // The old broad trigger must be replaced even when its name already exists.
+    db.exec("DROP TRIGGER calls_fts_au; CREATE TRIGGER calls_fts_au AFTER UPDATE ON calls BEGIN SELECT 1; END;");
+    expect(migrate(db)).toEqual({ from: version, to: 12, newer: false });
+    const archive = () => db.query("SELECT token FROM archive_identity WHERE id = 1").get() as { token: string };
+    const row = () => db.query("SELECT deletion_token, summary_redo, summarized_redo FROM calls WHERE id = 'old'").get() as {
+      deletion_token: string; summary_redo: string | null; summarized_redo: string | null;
+    };
+    const original = row();
+    const identity = archive();
+    expect(identity.token).toMatch(/^[a-f0-9]{32}$/u);
+    expect(original).toEqual({ deletion_token: expect.stringMatching(/^[a-f0-9]{32}$/u), summary_redo: null, summarized_redo: null });
+    migrate(db);
+    expect(archive()).toEqual(identity);
+    expect(row()).toEqual(original);
+    db.exec("UPDATE calls SET title = 'Changed title' WHERE id = 'old'");
+    expect(row()).toEqual(original);
+    expect(db.query("SELECT call_id FROM calls_fts WHERE calls_fts MATCH 'Changed'").all()).toEqual([{ call_id: "old" }]);
+    const trigger = db.query("SELECT sql FROM sqlite_master WHERE name = 'calls_fts_au'").get() as { sql: string };
+    expect(trigger.sql).toContain("AFTER UPDATE OF id, title, overview, short_summary, action_items, summary_json ON calls");
+    db.exec("DELETE FROM calls WHERE id = 'old'; INSERT INTO calls (id, title) VALUES ('old', 'Replacement')");
+    expect(row().deletion_token).not.toBe(original.deletion_token);
+    expect(archive()).toEqual(identity);
+    expect(db.query("SELECT call_id FROM calls_fts WHERE calls_fts MATCH 'Replacement'").all()).toEqual([{ call_id: "old" }]);
+  } finally { db.close(); }
+});
 
 /** A v8 database as the previous release left it: every earlier column, none of v9's. */
 function v8Database(): Database {
   const db = openDb(":memory:");
   migrate(db);
-  for (const name of V9_COLUMNS.slice().reverse()) {
+  db.exec("DROP TRIGGER calls_deletion_token; DROP TABLE archive_identity;");
+  for (const name of ADDED_FROM_V8.slice().reverse()) {
     db.exec("DROP INDEX IF EXISTS idx_calls_hidden");
     db.exec(`ALTER TABLE calls DROP COLUMN ${name}`);
   }
@@ -178,18 +214,18 @@ function v8Database(): Database {
   return db;
 }
 
-test("CURRENT_SCHEMA_VERSION is 10, a greppable literal", () => {
-  expect(CURRENT_SCHEMA_VERSION).toBe(10);
+test("CURRENT_SCHEMA_VERSION is 12, a greppable literal", () => {
+  expect(CURRENT_SCHEMA_VERSION).toBe(12);
   const source = readFileSync(join(REPO_ROOT, "src", "db", "index.ts"), "utf8");
-  expect(source).toMatch(/^export const CURRENT_SCHEMA_VERSION = 10;$/m);
+  expect(source).toMatch(/^export const CURRENT_SCHEMA_VERSION = 12;$/m);
 });
 
-test("v9 appends its call columns last, in the documented order, the same for fresh and upgraded databases", () => {
+test("call columns are appended in the documented order in fresh and upgraded databases", () => {
   const fresh = openDb(":memory:");
   migrate(fresh);
   const names = columns(fresh, "calls");
-  expect(names.slice(-V9_COLUMNS.length)).toEqual(V9_COLUMNS);
-  expect(names.slice(0, names.length - V9_COLUMNS.length)).toEqual([
+  expect(names.slice(-ADDED_FROM_V8.length)).toEqual(ADDED_FROM_V8);
+  expect(names.slice(0, names.length - ADDED_FROM_V8.length)).toEqual([
     "id", "title", "meeting_date", "duration", "host_email", "organizer_email", "meeting_link", "calendar_type",
     "transcript_url", "overview", "short_summary", "summary_json", "fireflies_created_at", "synced_at",
     "action_items", "summary_model", "summarized_at", "summary_error", "indexed_at", "indexed_hash",
@@ -197,7 +233,7 @@ test("v9 appends its call columns last, in the documented order, the same for fr
   ]);
   const upgraded = v8Database();
   expect(columns(upgraded, "calls")).not.toContain("hidden");
-  expect(migrate(upgraded)).toEqual({ from: 8, to: 10, newer: false });
+  expect(migrate(upgraded)).toEqual({ from: 8, to: 12, newer: false });
   expect(columns(upgraded, "calls")).toEqual(names);
   const index = upgraded.query("SELECT sql FROM sqlite_master WHERE name = 'idx_calls_hidden'").get() as { sql: string } | null;
   expect(index?.sql).toBe("CREATE INDEX idx_calls_hidden ON calls (hidden, meeting_date DESC)");
@@ -220,7 +256,7 @@ test("v9 backfills source and meeting_code, defaults hidden and attempts to 0, a
   ]);
   // Idempotent: a second run changes nothing, and never overwrites a value set since.
   db.exec("UPDATE calls SET source = 'recorder', meeting_code = 'kept' WHERE id = 'meet:mu0page-aaaaaa'");
-  expect(migrate(db)).toEqual({ from: 10, to: 10, newer: false });
+  expect(migrate(db)).toEqual({ from: 12, to: 12, newer: false });
   expect(db.query("SELECT source, meeting_code FROM calls WHERE id = 'meet:mu0page-aaaaaa'").get()).toEqual({ source: "recorder", meeting_code: "kept" });
 });
 
@@ -239,12 +275,12 @@ test("meetingCodeFromLink: a Google Meet code, lower-case, without query or frag
 test("a database newer than this code is left untouched with a warning, never an error", () => {
   const db = openDb(":memory:");
   migrate(db);
-  db.exec("PRAGMA user_version = 11");
+  db.exec("PRAGMA user_version = 13");
   db.exec("CREATE TABLE future_table (x TEXT)");
   const logs: string[] = [];
-  expect(migrate(db, { log: (line) => logs.push(line) })).toEqual({ from: 11, to: 11, newer: true });
-  expect(logs).toEqual(["database schema 11 is newer than this version of meet-assistant (10); leaving it as it is"]);
-  expect((db.query("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(11);
+  expect(migrate(db, { log: (line) => logs.push(line) })).toEqual({ from: 13, to: 13, newer: true });
+  expect(logs).toEqual(["database schema 13 is newer than this version of meet-assistant (12); leaving it as it is"]);
+  expect((db.query("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(13);
   expect(db.inTransaction).toBe(false);
 });
 
@@ -262,7 +298,7 @@ test("migrate runs in one transaction: a failure leaves the database exactly as 
 test("migrate inside a caller's transaction joins it instead of nesting", () => {
   const db = openDb(":memory:");
   db.transaction(() => migrate(db))();
-  expect((db.query("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(10);
+  expect((db.query("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(12);
 });
 
 test("several processes migrating the same new database at once all succeed and agree", async () => {
@@ -281,9 +317,9 @@ console.log(JSON.stringify(result));
     for (const result of results) expect(result).toMatchObject({ code: 0, err: "" });
     const outcomes = results.map((result) => JSON.parse(result.out) as { from: number; to: number });
     expect(outcomes.filter((o) => o.from === 0)).toHaveLength(1); // exactly one did the work
-    expect(outcomes.every((o) => o.to === 10)).toBe(true);
+    expect(outcomes.every((o) => o.to === 12)).toBe(true);
     const db = openDb(path);
-    expect(columns(db, "calls").slice(-V9_COLUMNS.length)).toEqual(V9_COLUMNS);
+    expect(columns(db, "calls").slice(-ADDED_FROM_V8.length)).toEqual(ADDED_FROM_V8);
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -299,8 +335,7 @@ test("v10 adds sentences.kind to a database from before chat, once, and a fresh 
   migrate(db);
   const columns = (d: Database) => (d.query("PRAGMA table_info(sentences)").all() as { name: string }[]).map((c) => c.name);
   expect(columns(db).at(-1)).toBe("kind");
-  expect((db.query("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(10);
-  expect(CURRENT_SCHEMA_VERSION).toBe(10);
+  expect((db.query("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(12);
   migrate(db); // idempotent: ALTER runs once
   expect(columns(db).filter((c) => c === "kind")).toHaveLength(1);
   const fresh = openDb(":memory:");

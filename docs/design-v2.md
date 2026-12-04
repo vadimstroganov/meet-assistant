@@ -421,6 +421,81 @@ a 400 skip one call (`indexed_hash = skipped:<config>`, pending again when the c
 timeout, then lexical + degraded; no embedder → clean no-op (never an error). `degraded` means semantic search was
 expected and failed: with `embed_provider none` search is lexical by choice, not degraded (a note says so).
 
+### Rejoins in the meetings view
+
+The daemon groups visible joined recordings in chronological order before applying the list limit. Adjacent
+recordings of the same nonempty Meet code can group if they do not overlap. The next join must be within
+`merge_gap_minutes` of the last nonempty recording's end, inclusive. The setting is a live nonnegative integer,
+defaulting to 20 minutes; 0 disables automatic grouping. Empty visits keep their place. An initial empty visit
+anchors the window until the first nonempty recording. Earlier empty parts appear only inside a meeting or
+when a saved boundary makes them visible. When database visibility is unknown, recordings with archive IDs
+stay separate. Hidden recordings are excluded from groups and retain their individual detail.
+
+The first recording supplies the meeting ID, title, code, language and start. Optional `parts` contains the
+ordered recorder directory IDs for navigation. Duration and turns are sums, participants are combined, and
+status follows the least finished member. A member URL opens the whole meeting. When the join is missing,
+the recording starts at the pipeline's established start. Turns and transcript gaps use each published
+transcript's clock. Optional `breaks` lists `{at, gap}` in seconds at each rejoin. Markdown marks those breaks,
+including empty rejoins. Local placeholder speaker numbers are distinct across recordings. Late audio and
+failed recordings remain visible as missing stretches in the combined detail.
+
+The daemon advertises `meetingGuards: 1` and `mergeGapMinutes` in status. Add `groups=1` to calls list, detail
+or Markdown reads for the grouped view. Without this opt-in the read is per recording. A supported list or
+detail returns `guard {count, digest}`, a count and SHA-256 of its ordered recording identities, when all
+members can be identified. Ingest writes a random UUID in `recording-id.json` before publishing a new directory.
+That file follows the recording through a rejoin rename. For an older recording, the daemon hashes its first
+event and first join, when present, or its original transcript ID, date and turns when there are no events.
+Reading the archive leaves its files untouched.
+
+Existing `group-boundary.json` files are read using predecessor and linked recording identities. A matching
+split takes precedence over a previously linked edge; a saved merge also applies when automatic grouping is
+disabled. Older directory-based keys do not establish an identity match. `mergePrevious` and
+`mergePreviousGuard` describe the preceding meeting when the two meetings are adjacent and can be combined.
+The archive, search, CLI and MCP continue to return individual recordings and their isolated notes.
+
+Mutations use dedicated `/v2/guarded/` routes. Guarded DELETE sends `count` and `digest` in the query;
+guarded POST sends `guard` in JSON. A changed membership or missing target returns HTTP 412, requiring a
+fresh membership read and confirmation. Legacy mutations on grouped recordings return HTTP 409 with
+`meeting_guard_required`. Legacy per-recording mutations continue to work for standalone recordings.
+
+Guarded `POST /v2/guarded/group` accepts `{id, action, previousId, guard, previousGuard?}`. A split confirms
+the containing meeting. A merge confirms both meetings and keeps their existing members together, including
+when automatic grouping is disabled. `group-boundary.json` stores the predecessor identity and the linked
+recording identities. A matching split takes precedence over a previously linked edge. Manual boundaries
+saved with older directory-based keys require a fresh confirmation.
+
+A group rename updates its first recording, the source of the meeting's title. A published rename leaves
+`rename-pending.json {title}` until both transcript files are updated. Startup completes any such rename
+before accepting ingest or running the database outbox.
+
+Delete preflights every member and resolves ownership of its archive row and duplicates before moving
+anything. A guarded delete that removes nothing returns HTTP 412. The operation directory holds the moved
+recordings and `delete.json` version 3. Its `members` record names and recording identities; its optional
+`database` records the archive identity and each row's identity. The recording identity survives an interrupted
+delete and rollback. Startup and live recovery roll back `.deleting-<nonce>`, reserving the original names
+until rollback succeeds. A failed database delete marks the stage for rollback before restoring directories.
+Replay of `.delete-commit-<nonce>` verifies the archive, rows and staged directories. A mismatch or a legacy
+commit without recording identities preserves the staged files, reports `deletionProblems` in status and a
+warning in doctor, and leaves unrelated outbox work available. Completed `.deleted-<nonce>` directories
+are removed.
+
+The first recording directory holds `group-notes-<digest>.json` for each membership that has requested
+or generated notes. It records `membership`, `hash`, `revision` (empty here), state, notes and retry data.
+A save checks the current membership, transcript hash and reserved revision. A live recording finish can authorize
+automatic whole-meeting notes for that exact input, within the seven-day backlog. Viewing history,
+restarting, changing the merge gap and moving file timestamps cannot authorize a run. Skipped recordings
+stay visible and their contents are excluded from the model input. The first startup writes
+`state/group-notes-activation.json`. An invalid activation marker is repaired and reported in doctor.
+Per-recording notes use the regular backlog and retry policy.
+
+**Write notes** and **Try again** use guarded `POST /v2/guarded/notes` with `{id, guard}` to persist a request
+for the confirmed membership. Historical groups awaiting an explicit request return `notesState: "unwritten"`.
+Earlier requests that only named directories require a fresh confirmation. Provider availability uses
+the effective provider and the response carries the off reason. The AI lock, hourly attempt budget, provider
+breaker and retry policy apply to all notes, including fallback model attempts. A group whose state cannot
+be written gets a retry deadline in `state/group-notes-retry.json`, with the rest of the pass continuing.
+The archive, search, CLI and MCP continue to return individual recordings and their isolated notes.
+
 ## 8. Extension (v1.0)
 
 English UI, brand "Meet Assistant", with a mascot whose pose is the state of the call. Manifest: fixed `key` (unless

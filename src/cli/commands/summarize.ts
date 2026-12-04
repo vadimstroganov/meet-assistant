@@ -9,7 +9,7 @@ import { commandConfig, openStore } from "../deps";
 export const summarize: Command = {
   name: "summarize",
   usage: "summarize [<call-id>] [--backlog] [--force [--yes] [--no-cap]] [--limit N] [--status]",
-  summary: "write AI notes for calls from the last 7 days that have none (--backlog: older ones too; <call-id>: retry one; "
+  summary: "write per-recording AI notes for calls from the last 7 days that have none (--backlog: older ones too; <call-id>: retry one; "
     + "--force: rewrite notes that exist, for one call, or for every call with --backlog --yes, at most "
     + "ai_max_summaries_per_hour model runs an hour unless --no-cap)",
   booleanFlags: ["force", "status", "backlog", "yes", "no-cap"],

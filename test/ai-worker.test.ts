@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, utimesSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONFIG_KEYS, type Config } from "../src/config";
@@ -8,6 +8,7 @@ import { getPendingCalls } from "../src/core/queries";
 import type { MeetingTranscript } from "../src/core/transcript";
 import type { DaemonContext, RouteHandler } from "../src/daemon/main";
 import { AI_WORKER_HOOK, createAiWorker, launchAiWorker, type AiWorkerDeps } from "../src/daemon/ai-worker";
+import { authorizeFinishedGroupNotes } from "../src/daemon/group-summaries";
 import { migrate, openDb } from "../src/db";
 import { upsertTranscript } from "../src/db/repository";
 import { EmbedError, type Embedder } from "../src/embed";
@@ -16,9 +17,14 @@ import { acquireAiLock } from "../src/summarize/ai-lock";
 import { llmStatusFile, loadAiBreaker } from "../src/summarize/breaker";
 import { summaryFailure, type AiProvider, type ProviderCheck, type SummaryFailure, type SummaryRequest, type SummaryResult } from "../src/summarize/schema";
 import { resolvePaths } from "../src/paths";
-import { resolveProvider } from "../src/llm/select";
+import { NO_AI_FOUND, resolveProvider } from "../src/llm/select";
+import { OpenAiSummarizer } from "../src/llm/openai";
+import { createApp } from "../src/recorder/app";
+import { groupNotesFor, meetingSummary, type Runtime } from "../src/recorder/calls";
+import { storedGroupNotes, requestGroupNotes, GROUP_NOTES_FILE } from "../src/recorder/group-notes";
+import { hiddenCalls } from "../src/store/hidden";
 import { FakeEmbedder, testConfig, transcript, turn } from "./helpers";
-import { claudeHandler, cliDeps, fakeRun, SUMMARY } from "./ai-fakes";
+import { claudeEnvelope, claudeHandler, cliDeps, fakeRun, SUMMARY } from "./ai-fakes";
 
 const root = mkdtempSync(join(tmpdir(), "meet-assistant-ai-worker-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -123,6 +129,452 @@ function harness(opts: { config?: Partial<Config>; embedder?: () => Embedder | n
 }
 
 const row = (db: Database, id: string) => db.query("SELECT * FROM calls WHERE id = ?").get(id) as Record<string, any>;
+function blockNotesWrite(h: Harness, dir: string): void {
+  const state = groupNotes(h);
+  writeFileSync(join(dir, GROUP_NOTES_FILE), JSON.stringify(state));
+  const file = join(dir, `group-notes-${state.membership}.json`);
+  rmSync(file);
+  mkdirSync(file);
+}
+
+function runtime(h: Harness): Runtime {
+  return { current: null, queued: [], selfName: h.ctx.config().selfName ?? "", now: h.clock.now,
+    mergeGapMinutes: h.ctx.config().mergeGapMinutes };
+}
+
+function currentGroup(h: Harness, id = "first") {
+  return meetingSummary(h.ctx.paths.recordingsDir, id, runtime(h), () => hiddenCalls(h.db))!;
+}
+
+function groupNotes(h: Harness, id = "first") {
+  return groupNotesFor(h.ctx.paths.recordingsDir, currentGroup(h, id), runtime(h));
+}
+
+function savedNotes(h: Harness, dir: string) {
+  return storedGroupNotes(dir, currentGroup(h).guard?.digest);
+}
+
+function requestNotes(h: Harness, dir: string): void {
+  const state = groupNotes(h);
+  requestGroupNotes(dir, state, state.membership);
+}
+
+function rejoin(h: Harness, id: string, minutes: number, finishedAt = h.clock.now, speech = id, speaker = "Test User"): string {
+  const start = T0 + minutes * 60_000;
+  const t = call("meet:" + id, new Date(start).toISOString());
+  t.turns[0]!.text = `${speech} ${WORDS}`;
+  t.turns[0]!.speakerName = speaker;
+  t.speakers[0]!.name = speaker;
+  upsertTranscript(h.db, t, new Date(finishedAt).toISOString());
+  const dir = join(h.ctx.paths.recordingsDir, id);
+  mkdirSync(dir, { recursive: true });
+  const events = [
+    { t: start, name: "call.joined", data: { code: "abc-defg-hij" } },
+    { t: start + 60_000, name: "call.ended", data: {} },
+  ];
+  writeFileSync(join(dir, "events.jsonl"), events.map(event => JSON.stringify(event)).join("\n"));
+  writeFileSync(join(dir, "transcript.json"), JSON.stringify({ ...t, schema: "google-meet-catcher/transcript@1", gaps: [] }));
+  writeFileSync(join(dir, "db.json"), JSON.stringify({ id: t.id }));
+  const done = join(dir, "done.json");
+  writeFileSync(done, JSON.stringify({ status: "published", callStartMs: start }));
+  utimesSync(done, finishedAt / 1000, finishedAt / 1000);
+  if (finishedAt === h.clock.now) {
+    authorizeFinishedGroupNotes(h.ctx.paths.recordingsDir, dir, runtime(h), () => hiddenCalls(h.db), finishedAt);
+  }
+  return dir;
+}
+
+test("whole-meeting and isolated notes share one hourly slot", async () => {
+  const h = harness({ config: { aiMaxSummariesPerHour: 1 } });
+  const first = rejoin(h, "first", -8);
+  rejoin(h, "second", -6);
+  const prompts: string[] = [];
+  const provider = new OpenAiSummarizer({
+    baseUrl: "https://api.openai.com/v1/chat/completions", apiKey: "fake", model: "gpt-5",
+  }, async (_url, init) => {
+    prompts.push(String(init?.body));
+    return Response.json({
+      choices: [{ message: { content: JSON.stringify(SUMMARY) } }],
+    });
+  }, () => new Date(h.clock.now));
+  h.deps.resolve = async () => ({ kind: "ok", provider });
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    expect((await worker.runPass()).summaries).toMatchObject({ ok: 1, total: 3 });
+    expect(prompts[0]).toContain("first word0");
+    expect(prompts[0]).toContain("second word0");
+    expect(savedNotes(h, first)).toMatchObject({ state: "ready", notes: SUMMARY });
+    expect(row(h.db, "meet:first").summarized_at).toBeNull();
+    expect(row(h.db, "meet:second").summarized_at).toBeNull();
+    h.clock.now += 3_600_001;
+    expect((await worker.runPass()).summaries).toMatchObject({ ok: 1, total: 2 });
+    h.clock.now += 3_600_001;
+    expect((await worker.runPass()).summaries).toMatchObject({ ok: 1, total: 1 });
+    expect(prompts).toHaveLength(3);
+    expect(prompts[1]).toContain("second word0");
+    expect(prompts[1]).not.toContain("first word0");
+    expect(prompts[2]).toContain("first word0");
+    expect(prompts[2]).not.toContain("second word0");
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("recent isolated notes predate activation and whole-meeting notes still require a request", async () => {
+  const h = harness();
+  const first = rejoin(h, "first", -8, T0 - 5000);
+  rejoin(h, "second", -6, T0 - 5000);
+  upsertTranscript(h.db, call("legacy-import", new Date(T0 - 86_400_000).toISOString()), new Date(T0 - 5000).toISOString());
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    expect((await worker.runPass()).summaries).toMatchObject({ total: 3, ok: 3 });
+    expect(row(h.db, "legacy-import").summarized_at).not.toBeNull();
+    expect(savedNotes(h, first)).toBeNull();
+    requestNotes(h, first);
+    expect((await worker.runPass()).summaries).toMatchObject({ total: 1, ok: 1 });
+    expect(savedNotes(h, first)).toMatchObject({ state: "ready", notes: SUMMARY });
+    expect(row(h.db, "meet:first").summarized_at).not.toBeNull();
+    expect(row(h.db, "meet:second").summarized_at).not.toBeNull();
+    expect((await worker.runPass()).summaries).toMatchObject({ total: 0 });
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("switching the gap from zero cannot schedule yesterday's whole-meeting notes", async () => {
+  const h = harness({ config: { mergeGapMinutes: 0 } });
+  const first = rejoin(h, "first", -8);
+  rejoin(h, "second", -6);
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    await worker.runPass();
+    h.clock.now += 86_400_000;
+    h.config.current.mergeGapMinutes = 20;
+    expect((await worker.runPass()).summaries).toMatchObject({ total: 0 });
+    expect(savedNotes(h, first)).toBeNull();
+    expect(h.provider.runs.some(req => req.callId === "first")).toBe(false);
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("reconfiguring a nonzero gap restores the original notes without another model run", async () => {
+  const h = harness();
+  const first = rejoin(h, "first", -50);
+  rejoin(h, "second", -45);
+  rejoin(h, "third", -18);
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    await worker.runPass();
+    expect(savedNotes(h, first)?.state).toBe("ready");
+    h.config.current.mergeGapMinutes = 30;
+    await worker.runPass();
+    h.config.current.mergeGapMinutes = 20;
+    await worker.runPass();
+    expect(h.provider.runs.filter(req => req.callId === "first")).toHaveLength(1);
+    expect(savedNotes(h, first)?.state).toBe("ready");
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("a requested historical group survives the second member's same-tab rename", async () => {
+  const h = harness();
+  const first = rejoin(h, "first", -8, T0 - 5000);
+  const second = rejoin(h, "second", -6, T0 - 5000);
+  requestNotes(h, first);
+  renameSync(second, second + "~1");
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    await worker.runPass();
+    expect(h.provider.runs.filter(req => req.callId === "first")).toHaveLength(1);
+    expect(savedNotes(h, first)?.state).toBe("ready");
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("an in-flight group run saves once when its first recording moves to a part directory", async () => {
+  const h = harness();
+  const first = rejoin(h, "first", -8);
+  rejoin(h, "second", -6);
+  const initialAnswer = h.provider.answer;
+  h.provider.answer = req => {
+    if (req.callId === "first") renameSync(first, first + "~1");
+    return initialAnswer(req);
+  };
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    expect((await worker.runPass()).summaries).toMatchObject({ ok: 3 });
+    expect(storedGroupNotes(first + "~1", currentGroup(h, "first~1").guard?.digest)?.state).toBe("ready");
+    await worker.runPass();
+    expect(h.provider.runs.filter(req => req.callId === "first")).toHaveLength(1);
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("skipped recording speech and names stay out of whole-meeting prompts", async () => {
+  const h = harness();
+  const first = rejoin(h, "first", -8, T0, "private skipped", "Skipped Speaker");
+  h.db.query("DELETE FROM calls WHERE id = 'meet:first'").run();
+  writeFileSync(join(first, "db.json"), JSON.stringify({ skipped: true }));
+  rejoin(h, "second", -6, T0, "eligible speech");
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    await worker.runPass();
+    const request = h.provider.runs.find(req => req.callId === "first");
+    expect(request?.prompt).toContain("eligible speech");
+    expect(request?.prompt).not.toContain("private skipped");
+    expect(request?.prompt).not.toContain("Skipped Speaker");
+    expect(request?.prompt).not.toContain("Call meet:first");
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("an unloadable group does not cause the worker to resolve the provider", async () => {
+  const h = harness();
+  const first = rejoin(h, "first", -8);
+  const second = rejoin(h, "second", -6);
+  requestNotes(h, first);
+  h.db.query("DELETE FROM calls").run();
+  rmSync(join(second, "transcript.json"));
+  let resolutions = 0;
+  h.deps.resolve = async () => { resolutions++; return { kind: "ok", provider: h.provider }; };
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    await worker.runPass();
+    await worker.runPass();
+    expect(resolutions).toBe(0);
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("a whole-meeting save failure defers its retry and does not starve isolated notes", async () => {
+  const h = harness();
+  const first = rejoin(h, "first", -8);
+  rejoin(h, "second", -6);
+  const initialAnswer = h.provider.answer;
+  h.provider.answer = req => {
+    if (req.callId === "first") blockNotesWrite(h, first);
+    return initialAnswer(req);
+  };
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    await worker.runPass();
+    expect(row(h.db, "meet:first").summarized_at).not.toBeNull();
+    expect(row(h.db, "meet:second").summarized_at).not.toBeNull();
+    await worker.stop();
+    const restarted = createAiWorker(h.ctx, h.deps);
+    try {
+      await restarted.runPass();
+      expect(h.provider.runs.filter(req => req.callId === "first")).toHaveLength(1);
+    } finally {
+      await restarted.stop();
+    }
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("a persistently unwritable meeting cannot take every hourly slot from isolated notes", async () => {
+  const h = harness({ config: { aiMaxSummariesPerHour: 1 } });
+  const first = rejoin(h, "first", -8);
+  rejoin(h, "second", -6);
+  const initialAnswer = h.provider.answer;
+  h.provider.answer = req => {
+    if (req.callId === "first") blockNotesWrite(h, first);
+    return initialAnswer(req);
+  };
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    await worker.runPass();
+    expect(h.provider.runs.map(req => req.callId)).toEqual(["first"]);
+    for (let hour = 0; hour < 3; hour++) {
+      h.clock.now += 3_600_001;
+      await worker.runPass();
+    }
+    expect(row(h.db, "meet:first").summarized_at).not.toBeNull();
+    expect(row(h.db, "meet:second").summarized_at).not.toBeNull();
+    expect(h.provider.runs.filter(req => req.callId === "first")).toHaveLength(1);
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("one hourly slot defers the Claude model fallback to the next hour", async () => {
+  const h = harness({ config: { llmProvider: "claude", claudeModel: "opus", aiMaxSummariesPerHour: 1 } });
+  upsertTranscript(h.db, call("a", "2026-09-26T08:00:00.000Z"), "2026-09-26T09:00:00.000Z");
+  const run = fakeRun(claudeHandler({ run: spec => spec.args.includes("opus")
+    ? { code: 1, stdout: claudeEnvelope({ is_error: true, api_error_status: 404, result: "There's an issue with the selected model (opus)." }) }
+    : { stdout: claudeEnvelope() } }));
+  h.deps.resolve = resolveProvider;
+  h.deps.providerDeps = { ...cliDeps(run), fetch: async () => new Response(""), workDir: h.ctx.paths.llmWorkDir, systemPromptFile: "/s" };
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    await worker.runPass();
+    const modelCalls = run.specs.filter(spec => spec.args[0] === "-p");
+    expect(modelCalls).toHaveLength(1);
+    expect(modelCalls[0]?.args).not.toContain("--fallback-model");
+    expect(loadAiBreaker(llmStatusFile(h.ctx.paths.stateDir)).runs).toHaveLength(1);
+    h.clock.now += 3_600_001;
+    expect((await worker.runPass()).summaries).toMatchObject({ ok: 1 });
+    const models = run.specs.filter(spec => spec.args[0] === "-p").map(spec => spec.args[spec.args.indexOf("--model") + 1]);
+    expect(models).toEqual(["opus", "sonnet"]);
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("one hourly slot defers the Codex model fallback to the next hour", async () => {
+  const h = harness({ config: { llmProvider: "codex", codexModel: "gpt-6-luna", aiMaxSummariesPerHour: 1 } });
+  upsertTranscript(h.db, call("a", "2026-09-26T08:00:00.000Z"), "2026-09-26T09:00:00.000Z");
+  const run = fakeRun(spec => {
+    if (spec.args[0] === "--version") return { stdout: "codex-cli 0.154.0" };
+    if (spec.args[0] === "login") return { stdout: "Logged in using ChatGPT" };
+    if (spec.args.includes("--help")) return { stdout: "--ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check --sandbox --color --json --output-schema --output-last-message" };
+    if (spec.args.includes("-m")) return { code: 1, stdout: JSON.stringify({ type: "turn.failed",
+      error: { message: "The 'gpt-6-luna' model is not supported when using Codex with a ChatGPT account." } }) };
+    writeFileSync(spec.args[spec.args.indexOf("-o") + 1]!, JSON.stringify(SUMMARY));
+    return {};
+  });
+  h.deps.resolve = resolveProvider;
+  h.deps.providerDeps = { ...cliDeps(run), fetch: async () => new Response(""), workDir: h.ctx.paths.llmWorkDir, systemPromptFile: "/s" };
+  const worker = createAiWorker(h.ctx, h.deps);
+  const modelCalls = () => run.specs.filter(spec => spec.args[0] === "exec" && !spec.args.includes("--help"));
+  try {
+    await worker.runPass();
+    expect(modelCalls()).toHaveLength(1);
+    expect(loadAiBreaker(llmStatusFile(h.ctx.paths.stateDir)).runs).toHaveLength(1);
+    h.clock.now += 3_600_001;
+    expect((await worker.runPass()).summaries).toMatchObject({ ok: 1 });
+    expect(modelCalls()).toHaveLength(2);
+    expect(modelCalls()[1]?.args).not.toContain("-m");
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("Write notes reports why auto is off before accepting a historical request", async () => {
+  const h = harness();
+  const first = rejoin(h, "first", -8, T0 - 5000);
+  rejoin(h, "second", -6, T0 - 5000);
+  const run = fakeRun(() => ({ code: null, spawnError: { code: "ENOENT", message: "not found" } }));
+  h.deps.resolve = resolveProvider;
+  h.deps.providerDeps = { ...cliDeps(run), fetch: async () => new Response(""), workDir: h.ctx.paths.llmWorkDir, systemPromptFile: "/s" };
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    const secret = "synthetic-secret";
+    const app = createApp({
+      secret, callsDir: h.ctx.paths.recordingsDir, port: () => 27556, build: null,
+      runtime: () => runtime(h), config: () => ({ apiKey: null, selfName: "" }),
+      hidden: () => hiddenCalls(h.db),
+      ingest: { handlePcm: () => new Response(), handleEvent: () => new Response(), recordEvent: () => new Response() },
+      disk: { status: () => null, markFull: () => {} },
+      finishing: () => ({ current: null, queued: [] }), log: h.ctx.log,
+      checkGroupNotesOff: () => worker.checkGroupNotesOff(),
+    });
+    const response = await app(new Request("http://127.0.0.1:27556/v2/guarded/notes", {
+      method: "POST", headers: { authorization: `Bearer ${secret}`, host: "127.0.0.1:27556" },
+      body: JSON.stringify({ id: "first", guard: currentGroup(h).guard }),
+    }));
+    expect(response.status).toBe(409);
+    expect(await response.text()).toContain(NO_AI_FOUND);
+    expect(savedNotes(h, first)).toBeNull();
+    expect(worker.status().ai).toMatchObject({ provider: "auto", state: "off", message: NO_AI_FOUND });
+    expect(run.specs).toHaveLength(2);
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+for (const changed of ["membership", "transcript"] as const) {
+  test(`a whole-meeting run discards its result when the ${changed} changes`, async () => {
+    const h = harness();
+    const first = rejoin(h, "first", -8);
+    rejoin(h, "second", -6);
+    h.provider.answer = req => {
+      if (req.callId === "first") {
+        if (changed === "membership") rejoin(h, "third", -4);
+        else rejoin(h, "second", -6, T0, "new transcript");
+      }
+      return { ok: true, summary: SUMMARY, model: "m" };
+    };
+    const worker = createAiWorker(h.ctx, h.deps);
+    try {
+      expect((await worker.runPass()).summaries).toMatchObject({ total: 3, ok: 2 });
+      expect(savedNotes(h, first)?.state).not.toBe("ready");
+    } finally {
+      await worker.stop();
+      h.db.close();
+    }
+  });
+}
+
+test("a whole-meeting provider failure leaves member notes pending under the same breaker", async () => {
+  const h = harness();
+  const first = rejoin(h, "first", -8);
+  rejoin(h, "second", -6);
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    h.provider.answer = () => summaryFailure("Provider is overloaded", "overloaded");
+    expect((await worker.runPass()).summaries).toMatchObject({ total: 3, failed: 1, ok: 0 });
+    expect(savedNotes(h, first)).toMatchObject({ attempts: 0, errorKind: "overloaded" });
+    expect((await worker.runPass()).summaries).toEqual({ skipped: "paused: overloaded" });
+    expect(h.provider.runs.map(req => req.callId)).toEqual(["first"]);
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
+test("a whole-meeting failure backs off and an explicit retry can run outside the automatic window", async () => {
+  const h = harness();
+  const first = rejoin(h, "first", -8);
+  rejoin(h, "second", -6);
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    await worker.runPass(); // establish provider evidence and write all three jobs
+    rejoin(h, "second", -6, T0, "changed");
+    requestNotes(h, first);
+    h.provider.answer = req => req.callId === "first" ? summaryFailure("timed out", "timeout")
+      : { ok: true, summary: SUMMARY, model: "m" };
+    for (const [attempts, delayHours] of [[1, 1], [2, 6], [3, 24]] as const) {
+      expect((await worker.runPass()).summaries).toMatchObject({ failed: 1 });
+      expect(savedNotes(h, first)).toMatchObject({ attempts, nextAt: h.clock.now + delayHours * 3_600_000 });
+      expect((await worker.runPass()).summaries).toMatchObject({ total: 0 });
+      h.clock.now += delayHours * 3_600_000;
+    }
+    expect(h.provider.runs.at(-1)).toMatchObject({ callId: "first", effort: "low" });
+    expect(savedNotes(h, first)).toMatchObject({ state: "failed" });
+    h.clock.now += 8 * 86_400_000;
+    requestNotes(h, first);
+    requestNotes(h, first);
+    h.provider.answer = () => ({ ok: true, summary: SUMMARY, model: "m" });
+    expect((await worker.runPass()).summaries).toMatchObject({ failed: 0, ok: 1, total: 1 });
+    expect(savedNotes(h, first)).toMatchObject({ attempts: 0, state: "ready" });
+    expect((await worker.runPass()).summaries).toMatchObject({ total: 0 });
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
+});
+
 async function until(check: () => boolean, ms = 3000): Promise<void> {
   const deadline = Date.now() + ms;
   while (!check()) {
@@ -536,4 +988,21 @@ test("the search part of /v2/status: off, a rejected key, a probe that failed", 
 
 test("the hook has the DaemonHooks shape", () => {
   expect(typeof AI_WORKER_HOOK.startAiWorker).toBe("function");
+});
+
+test("isolated recordings without a meeting date keep their normal archive order", async () => {
+  const h = harness({ config: { aiMaxSummariesPerHour: 1 } });
+  upsertTranscript(h.db, call("dated", "2026-09-26T08:00:00Z"), "2026-09-26T08:30:00Z");
+  upsertTranscript(h.db, call("undated", "2026-09-26T07:00:00Z"), "2026-09-26T09:30:00Z");
+  h.db.query("UPDATE calls SET meeting_date = NULL WHERE id = 'undated'").run();
+  const worker = createAiWorker(h.ctx, h.deps);
+  try {
+    await worker.runPass();
+    expect(h.provider.runs.map(req => req.callId)).toEqual(["undated"]);
+    expect(row(h.db, "undated").summarized_at).not.toBeNull();
+    expect(row(h.db, "dated").summarized_at).toBeNull();
+  } finally {
+    await worker.stop();
+    h.db.close();
+  }
 });

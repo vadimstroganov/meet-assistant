@@ -16,5 +16,6 @@
   "extension_key": true,
   "auto_update": true,
   "auto_update_delay_hours": 12,
+  "merge_gap_minutes": 20,
   "audio_retention_days": 3
 }

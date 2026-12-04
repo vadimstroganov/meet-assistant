@@ -3,6 +3,11 @@
 
 import { CHAT_SEEN, chatIds } from "./chat";
 
+/** The database id of a recorder call. */
+export function recorderCallId(page: string, part: number): string {
+  return part > 1 ? `meet:${page}-part${part}` : `meet:${page}`;
+}
+
 export interface PartEvent { t: number; name: string; data: Record<string, unknown> }
 
 // A captions subscription's identity, as channel-captions.ts liveWindows keys it.

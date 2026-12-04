@@ -15,6 +15,7 @@ import { writeFileAtomic } from "../../install/fsutil";
 import { buildDiagnosticReport, installedVersions, knownSecrets, REPORT_LOG_LINES } from "../../install/report";
 import { defaultSeams, type LifecycleSeams } from "../../install/seams";
 import { resolvePaths } from "../../paths";
+import { groupActivationWarning } from "../../recorder/group-notes";
 import { loadSecret } from "../../recorder/secret";
 import { collectStatus, formatStatus } from "../../status";
 import { lastLines } from "./logs";
@@ -41,8 +42,12 @@ export function makeDoctorCommand(seams: LifecycleSeams): Command {
       const paths = resolvePaths(deps.env, deps.home);
       const install = await runInstallChecks({
         paths, config: cfg, home: deps.home, env: deps.env, run: seams.run, fetch: seams.fetch, uid: seams.uid,
-        now: deps.now, deep: booleanFlag(args, "deep"),
+        now: deps.now, deep: booleanFlag(args, "deep"), db,
       });
+      const activationWarning = groupActivationWarning(paths.stateDir);
+      if (activationWarning && !install.some(check => check.name === "whole-meeting notes")) {
+        install.push({ name: "whole-meeting notes", ok: false, fatal: false, detail: activationWarning });
+      }
       // What the running daemon reports of its STT key and AI provider (`stt`, `llm`) replaces the configuration's
       // presence-only lines of the same name: a key that is set can still be refused, a CLI that is found signed out.
       const fromDaemon = new Set(install.map((check) => check.name));

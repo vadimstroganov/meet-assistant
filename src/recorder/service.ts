@@ -16,7 +16,7 @@
 import type { Server } from "bun";
 import { createApp, type AppDeps, type AppExtensions } from "./app";
 import { createBuildAnswer, type BuildAnswer } from "./build-answer";
-import type { HiddenLookup, NotesLookup } from "./calls";
+import type { HiddenLookup, NotesLookup, Runtime } from "./calls";
 import { Compressor } from "./compress";
 import { Disk, diskThresholds } from "./disk";
 import { ExtensionTracker } from "./extension-tracker";
@@ -25,9 +25,9 @@ import { Finisher, type FinishConfig } from "./finish";
 import { Ingest } from "./ingest";
 import { pipelineRunner, type RunPipeline } from "./job";
 import type { PipelineResult } from "./pipeline";
-import { removeCall, removeLeftovers, type CallStore } from "./remove";
+import { deletionProblems, removeCall, removeLeftovers, recoverRemovals, type CallStore } from "./remove";
 import { startRetention, type LobbyIngest } from "./retention";
-import type { RetitleListener } from "./transcript-file";
+import { recoverTitles, type RetitleListener } from "./transcript-file";
 
 export const SWEEP_MS = 15_000;
 /** A page that stored a batch this recently, and is not finished, is being recorded (the extension sends every few s). */
@@ -78,6 +78,9 @@ export interface RecorderOptions {
   extensions?: AppExtensions;
   /** The AI notes of a call, for its detail and markdown. */
   notes?: NotesLookup;
+  groupNotesOffReason?: () => string | null;
+  checkGroupNotesOff?: () => Promise<string | null>;
+  onGroupChanged?: () => void;
   /** The calls the database hides (left out of the meetings list, marked in a detail). */
   hidden?: HiddenLookup;
   /** The database operations needed to delete a call, or null while it is unavailable. */
@@ -85,6 +88,7 @@ export interface RecorderOptions {
   /** After a published call was renamed. */
   onRetitled?: RetitleListener;
   /** After a call was finished (done.json written). */
+  onFinished?: (dir: string, rt: Runtime) => void;
   onRecorded?: (page: string, dir: string, status: PipelineResult["status"]) => void;
   /** When the STT provider refused the key or the balance. */
   onAccountError?: (reason: string) => void;
@@ -133,6 +137,7 @@ export interface Recorder {
   tracker: ExtensionTracker;
   /** What GET /v2/build answers, and whether the extension directory has been seen holding the daemon's build. */
   buildAnswer: BuildAnswer;
+  runtime(): Runtime;
   /** Whether a call is being recorded or finished (an update waits until neither). From memory: no disk scan. */
   activity(now?: number): RecorderActivity;
   /** Stops the timers and the HTTP server; a pipeline child still running finishes on its own. */
@@ -152,6 +157,8 @@ export function startRecorder(o: RecorderOptions): Recorder {
   const timing: RecorderTiming = { sweepMs: SWEEP_MS, endedGraceMs: 30_000, backlogQuietMs: 30_000, bindRetryMs: BIND_RETRY_MS, ...o.timing };
   const disk = new Disk({ path: o.callsDir, ...diskThresholds(o.env), log });
   const ingest = new Ingest({ callsDir: o.callsDir, disk, log, onRetitled: o.onRetitled });
+  recoverRemovals(o.callsDir, log, ingest);
+  recoverTitles(o.callsDir, log);
   // Before anything is received: a next part a finish cut short left takes the page's place first.
   ingest.recover();
   void removeLeftovers(o.callsDir, log);
@@ -164,6 +171,7 @@ export function startRecorder(o: RecorderOptions): Recorder {
     disk,
     log,
     compress: (dir) => compressor.request(dir),
+    onFinished: (dir) => o.onFinished?.(dir, runtime()),
     onRecorded: o.onRecorded,
     onAccountError: o.onAccountError,
     endedGraceMs: timing.endedGraceMs,
@@ -189,6 +197,11 @@ export function startRecorder(o: RecorderOptions): Recorder {
   };
 
   const recording = (now = Date.now()): string[] => ingest.recording(now, RECORDING_WINDOW_MS, OPEN_CALL_CAP_MS);
+  const runtime = (): Runtime => ({
+    current: finisher.current, queued: finisher.queue,
+    selfName: o.config().selfName, mergeGapMinutes: o.config().mergeGapMinutes,
+    groupNotesOffReason: o.groupNotesOffReason?.(),
+  });
   const fetch = createApp({
     secret: o.secret,
     callsDir: o.callsDir,
@@ -200,17 +213,23 @@ export function startRecorder(o: RecorderOptions): Recorder {
     disk,
     finishing: () => ({ current: finisher.current, queued: finisher.queue }),
     log,
-    statusExtras: o.statusExtras,
+    statusExtras: () => {
+      const problems = deletionProblems(o.callsDir);
+      return { ...o.statusExtras?.(), ...(problems.length && { deletionProblems: problems }) };
+    },
     extensions: o.extensions,
     tracker,
     notes: o.notes,
     hidden: o.hidden,
     recording: () => recording(),
-    remove: (id, startedAt) => removeCall({
+    runtime,
+    onGroupChanged: o.onGroupChanged,
+    checkGroupNotesOff: o.checkGroupNotesOff,
+    remove: (id, startedAt, parts, guard) => removeCall({
       callsDir: o.callsDir,
-      runtime: () => ({ current: finisher.current, queued: finisher.queue, selfName: o.config().selfName }),
+      runtime,
       recording: () => recording(), ingest, store: () => o.callStore?.() ?? null, log,
-    }, id, startedAt),
+    }, id, startedAt, parts, guard),
   });
 
   const bind = (): void => {
@@ -236,6 +255,7 @@ export function startRecorder(o: RecorderOptions): Recorder {
   disk.sample();
   const sweep = setInterval(() => {
     disk.sample();
+    recoverRemovals(o.callsDir, log, ingest, false);
     finisher.sweep();
     tracker.flush(false);
     try {
@@ -260,6 +280,7 @@ export function startRecorder(o: RecorderOptions): Recorder {
     ingest,
     tracker,
     buildAnswer,
+    runtime,
     activity: (now = Date.now()) => ({ recording: recording(now), finishing: finisher.status() }),
     stop() {
       stopped = true;

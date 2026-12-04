@@ -1,18 +1,23 @@
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { recordingIdentity } from "../../src/recorder/recording-id";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deleteCalls, duplicatesOf } from "../../src/core/queries";
 import { migrate, openDb } from "../../src/db";
+import { upsertTranscript } from "../../src/db/repository";
 import { recorderActivity } from "../../src/install/idle";
 import { audioWithoutTranscript } from "../../src/install/uninstall";
 import { callSummary, listCalls, type Runtime } from "../../src/recorder/calls";
 import { Ingest } from "../../src/recorder/ingest";
+import { deletionStore } from "../../src/recorder/removal-store";
 import type { Transcript } from "../../src/recorder/pipeline";
+import * as removals from "../../src/recorder/remove";
 import { removeCall, removeLeftovers, type CallStore } from "../../src/recorder/remove";
 import { IN_CALL_FRESH_MS } from "../../src/recorder/finish";
 import { RECORDING_WINDOW_MS } from "../../src/recorder/service";
-import { Outbox } from "../../src/store/outbox";
+import { Store } from "../../src/store";
+import { Outbox, toMeetingTranscript } from "../../src/store/outbox";
 
 const root = mkdtempSync(join(tmpdir(), "meet-assistant-remove-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -44,14 +49,29 @@ function setup() {
   const ingest = new Ingest({ callsDir, disk: { critical: () => false }, log: (line) => log.push(line) });
   const runtime: Runtime = { current: null, queued: [], selfName: "Me", now: NOW };
   const recording: string[] = [];
-  const store: CallStore = { duplicatesOf: (id) => duplicatesOf(db, id), deleteCalls: (ids) => deleteCalls(db, ids) };
+  const store = deletionStore(db);
   const deps = { callsDir, runtime: () => runtime, recording: () => recording, ingest, store: (): CallStore | null => store, log: (line: string) => log.push(line), now: () => NOW };
   const published = (name: string, id: string) => {
-    db.run("INSERT INTO calls (id, title) VALUES (?, 'Weekly sync')", [id]);
-    db.run("INSERT INTO sentences (call_id, idx, text) VALUES (?, 0, 'A meeting')", [id]);
-    return makeCall(callsDir, name, { "done.json": { status: "published" }, "db.json": { id }, "transcript.json": transcript });
+    const text = JSON.stringify(transcript);
+    const hash = createHash("sha256").update(text).digest("hex");
+    upsertTranscript(db, toMeetingTranscript(id, transcript, null), new Date(NOW).toISOString());
+    return makeCall(callsDir, name, { "done.json": { status: "published" }, "db.json": { id, hash }, "transcript.json": text });
   };
   return { callsDir, db, ingest, runtime, recording, store, deps, log, published };
+}
+
+function stageCommit(s: ReturnType<typeof setup>, names: string[], suffix = "abcd"): string {
+  const stage = join(s.callsDir, `.delete-commit-${suffix}`);
+  mkdirSync(stage);
+  const database = { identity: s.store.archive(), rows: names.map((name) => s.store.row(`meet:${name}`)) };
+  const members = names.map((name) => {
+    const dir = join(s.callsDir, name);
+    const identity = recordingIdentity(dir);
+    renameSync(dir, join(stage, name));
+    return { name, identity };
+  });
+  writeFileSync(join(stage, "delete.json"), JSON.stringify({ version: 3, members, database, at: NOW }));
+  return stage;
 }
 
 async function cleaned(callsDir: string): Promise<void> {
@@ -134,7 +154,8 @@ test("a finished base part stays busy while its tab reports being in the meeting
         renamed: [at("call.title", NOW - 1000, { title: "Renamed" })],
         archived: [health(NOW - 30_000)],
       }[mode]!;
-      const dir = makeCall(s.callsDir, name, { "done.json": { status }, "events.jsonl": events, "late-events.jsonl": late });
+      const dir = makeCall(s.callsDir, name, { "done.json": { status }, "events.jsonl": events, "late-events.jsonl": late,
+        ...(status === "published" && { "db.json": { skipped: true } }) });
       const result = removeCall(s.deps, name);
       const busy = mode === "in-call" || mode === "rejoined";
       expect([status, mode, result.ok ? "deleted" : result.status]).toEqual([status, mode, busy ? 409 : "deleted"]);
@@ -233,6 +254,11 @@ test("an outbox pass already holding the deleted directory as a candidate never 
   const s = setup();
   s.published("a-trigger", "meet:trigger");
   s.published("page", "meet:page");
+  for (const name of ["a-trigger", "page"]) {
+    const path = join(s.callsDir, name, "db.json");
+    const db = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify({ ...db, late: "recheck" }));
+  }
   const ingested: string[] = [];
   let kept: string | null = null;
   const removed: ReturnType<typeof removeCall>[] = [];
@@ -260,7 +286,8 @@ test("a database failure restores every directory before answering 503 and leave
   s.db.run("UPDATE calls SET hidden = 1, duplicate_of = 'meet:page' WHERE id = 'meet:copy'");
   s.ingest.activityOf("page");
   s.store.deleteCalls = () => {
-    expect(readdirSync(s.callsDir).sort()).toEqual([`.deleted-copy-${NOW}`, `.deleted-page-${NOW}`]);
+    expect(existsSync(join(s.callsDir, "copy"))).toBe(false);
+    expect(existsSync(join(s.callsDir, "page"))).toBe(false);
     throw new Error("SQLITE_BUSY");
   };
   expect(removeCall(s.deps, "page")).toMatchObject({ ok: false, status: 503 });
@@ -272,16 +299,106 @@ test("a database failure restores every directory before answering 503 and leave
   expect(s.log.some((line) => line.includes("SQLITE_BUSY"))).toBe(true);
 });
 
-test("a failed second rename restores the first and never deletes database rows", () => {
+test("startup rolls back the first move of an uncommitted group deletion", async () => {
   const s = setup();
-  for (const name of ["page", "copy"]) s.published(name, `meet:${name}`);
-  s.db.run("UPDATE calls SET hidden = 1, duplicate_of = 'meet:page' WHERE id = 'meet:copy'");
-  writeFileSync(join(s.callsDir, `.deleted-copy-${NOW}`), "earlier deletion");
-  expect(removeCall(s.deps, "page")).toMatchObject({ ok: false, status: 500 });
-  expect(existsSync(join(s.callsDir, "page"))).toBe(true);
-  expect(existsSync(join(s.callsDir, "copy"))).toBe(true);
+  for (const name of ["page", "rejoin"]) s.published(name, `meet:${name}`);
+  const members = ["page", "rejoin"].map(name => ({ name, identity: recordingIdentity(join(s.callsDir, name)) }));
+  const stage = join(s.callsDir, ".deleting-abcd");
+  mkdirSync(stage);
+  writeFileSync(join(stage, "delete.json"), JSON.stringify({ version: 3, members, database: null, at: NOW }));
+  renameSync(join(s.callsDir, "page"), join(stage, "page"));
+  removals.recoverRemovals(s.callsDir, s.deps.log, s.ingest);
+  await cleaned(s.callsDir);
+  expect(recordingIdentity(join(s.callsDir, "page"))).toBe(members[0]!.identity);
+  expect(existsSync(join(s.callsDir, "rejoin"))).toBe(true);
   expect(s.db.query("SELECT id FROM calls").all()).toHaveLength(2);
-  expect(readFileSync(join(s.callsDir, `.deleted-copy-${NOW}`), "utf8")).toBe("earlier deletion");
+  expect(existsSync(stage)).toBe(false);
+});
+
+test("startup finishes a committed group deletion after the store opens", async () => {
+  const s = setup();
+  for (const name of ["page", "rejoin"]) s.published(name, `meet:${name}`);
+  stageCommit(s, ["page", "rejoin"]);
+  removals.recoverRemovals(s.callsDir, s.deps.log, s.ingest);
+  expect(await s.ingest.handleEvent(event("call.joined", NOW - 1)).text()).toBe("ignored: call deleted");
+  expect(s.db.query("SELECT id FROM calls").all()).toHaveLength(2);
+  removals.finishPendingRemovals(s.callsDir, s.deps.log, s.store);
+  removals.finishPendingRemovals(s.callsDir, s.deps.log, s.store);
+  await cleaned(s.callsDir);
+  expect(readdirSync(s.callsDir)).toEqual([]);
+  expect(s.db.query("SELECT id FROM calls").all()).toEqual([]);
+});
+
+test("the store completes pending deletes before ingest reuses a recording id", async () => {
+  const s = setup();
+  const { callsDir, db } = s;
+  s.published("page", "meet:page");
+  const stage = stageCommit(s, ["page"], "crashed");
+  makeCall(callsDir, "page", { "done.json": { status: "published" }, "db.json": { pending: true }, "transcript.json": {
+    ...transcript, title: "Rejoined meeting", meetingDate: new Date(NOW + 1000).toISOString(),
+    turns: [{ ...transcript.turns[0], text: "Rejoined words" }],
+  } });
+  const store = new Store({ dbPath: ":memory:", callsDir, open: () => db, log: () => {} });
+  try {
+    store.start();
+    await store.outbox.idle();
+    expect(store.db()?.query("SELECT title FROM calls WHERE id = 'meet:page'").get()).toEqual({ title: "Rejoined meeting" });
+    expect(store.db()?.query("SELECT text FROM sentences WHERE call_id = 'meet:page'").all()).toEqual([{ text: "Rejoined words" }]);
+    expect(existsSync(stage)).toBe(false);
+    await cleaned(callsDir);
+  } finally { await store.stop(); }
+});
+
+test("the open outbox waits on a reused id while continuing unrelated work during deletion cleanup", async () => {
+  const s = setup();
+  s.published("page", "meet:page");
+  const store = new Store({ dbPath: ":memory:", callsDir: s.callsDir, open: () => s.db, log: s.deps.log });
+  let blocked: string | undefined;
+  const deleteRows = s.store.deleteCalls;
+  s.store.deleteCalls = (archive, rows) => {
+    const stage = readdirSync(s.callsDir).find(name => name.startsWith(".delete-commit-"))!;
+    blocked = join(s.callsDir, stage.replace(".delete-commit-", ".deleted-"));
+    mkdirSync(blocked);
+    writeFileSync(join(blocked, "obstacle"), "synthetic cleanup error");
+    return deleteRows(archive, rows);
+  };
+  try {
+    store.start();
+    await store.outbox.idle();
+    expect(removeCall(s.deps, "page")).toEqual({ ok: true, removed: ["page"] });
+    expect(s.db.query("SELECT id FROM calls").all()).toEqual([]);
+    const replacement = makeCall(s.callsDir, "page", { "done.json": { status: "published" }, "db.json": { pending: true },
+      "transcript.json": { ...transcript, title: "Replacement meeting", meetingDate: new Date(NOW + 1000).toISOString() } });
+    makeCall(s.callsDir, "another", { "done.json": { status: "published" }, "db.json": { pending: true },
+      "transcript.json": { ...transcript, title: "Unrelated meeting", meetingDate: new Date(NOW + 1_000_000).toISOString() } });
+    store.wake();
+    await Bun.sleep(30);
+    await store.outbox.idle();
+    expect(s.db.query("SELECT id FROM calls").all()).toEqual([{ id: "meet:another" }]);
+    expect(JSON.parse(readFileSync(join(replacement, "db.json"), "utf8"))).toEqual({ pending: true });
+
+    rmSync(blocked!, { recursive: true, force: true });
+    store.wake();
+    await Bun.sleep(30);
+    await store.outbox.idle();
+    expect(s.db.query("SELECT id, title FROM calls WHERE id = 'meet:page'").all()).toEqual([{ id: "meet:page", title: "Replacement meeting" }]);
+    await cleaned(s.callsDir);
+  } finally { await store.stop(); }
+});
+
+test("group deletion checks the last member and its copies before moving any recordings", async () => {
+  const s = setup();
+  for (const name of ["page", "rejoin", "copy"]) s.published(name, `meet:${name}`);
+  s.db.run("UPDATE calls SET hidden = 1, duplicate_of = 'meet:rejoin' WHERE id = 'meet:copy'");
+  s.runtime.current = "copy";
+  expect(removeCall(s.deps, "page", undefined, ["page", "rejoin"])).toMatchObject({ ok: false, status: 409 });
+  expect(readdirSync(s.callsDir).sort()).toEqual(["copy", "page", "rejoin"]);
+  expect(s.db.query("SELECT id FROM calls").all()).toHaveLength(3);
+  s.runtime.current = null;
+  expect(removeCall(s.deps, "page", undefined, ["page", "rejoin"])).toEqual({ ok: true, removed: ["page", "rejoin", "copy"] });
+  await cleaned(s.callsDir);
+  expect(readdirSync(s.callsDir)).toEqual([]);
+  expect(s.db.query("SELECT id FROM calls").all()).toEqual([]);
 });
 
 test("startup removes only deletion leftovers, which meetings and activity readers already ignore", async () => {
@@ -324,4 +441,225 @@ test("the tombstone acknowledges stale PCM and events without writing, including
   expect(s.ingest.recording(NOW, RECORDING_WINDOW_MS)).not.toContain("batch-only");
   expect(await s.ingest.handlePcm({ ...meta, page: "batch-only", t0: NOW + 1 }, body).text()).toBe("ok");
   expect(existsSync(join(s.callsDir, "batch-only"))).toBe(true);
+});
+
+test("committed deletion replay preserves a replacement archive that reused the row id", async () => {
+  const s = setup();
+  s.published("page", "meet:page");
+  let blocked: string | undefined;
+  s.store.deleteCalls = () => {
+    const stage = readdirSync(s.callsDir).find((name) => name.startsWith(".delete-commit-"))!;
+    blocked = join(s.callsDir, stage.replace(".delete-commit-", ".deleted-"));
+    mkdirSync(blocked);
+    writeFileSync(join(blocked, "obstacle"), "");
+    return [];
+  };
+  expect(removeCall(s.deps, "page").ok).toBe(true);
+  rmSync(blocked!, { recursive: true, force: true });
+
+  const replacement = openDb(":memory:");
+  migrate(replacement);
+  replacement.run("INSERT INTO calls (id, title) VALUES ('meet:page', 'Different archive')");
+  expect(removals.pendingRemovalProblems(s.callsDir, deletionStore(replacement))).toEqual([expect.stringContaining("different archive")]);
+  const store = new Store({ dbPath: ":memory:", callsDir: s.callsDir, open: () => replacement, log: s.deps.log });
+  try {
+    store.start();
+    await store.outbox.idle();
+    expect(store.db()?.query("SELECT title FROM calls WHERE id = 'meet:page'").get()).toEqual({ title: "Different archive" });
+    expect(readdirSync(s.callsDir).some((name) => name.startsWith(".delete-commit-"))).toBe(true);
+    expect(store.status()).toMatchObject({ state: "ok", error: expect.stringContaining("archive") });
+  } finally { await store.stop(); }
+});
+
+test("committed deletion replay preserves a new row under the same id in the original archive", () => {
+  const s = setup();
+  s.published("page", "meet:page");
+  const stage = stageCommit(s, ["page"]);
+  const original = s.store.row("meet:page")!;
+  s.store.deleteCalls(s.store.archive(), [original]);
+  // Even identical transcript content and start do not identify a new row as the old one.
+  upsertTranscript(s.db, toMeetingTranscript("meet:page", transcript, null), new Date(NOW).toISOString());
+  expect(s.store.row("meet:page")?.token).not.toBe(original.token);
+  removals.finishPendingRemovals(s.callsDir, s.deps.log, s.store);
+  expect(existsSync(join(stage, "page"))).toBe(true);
+  expect(s.store.row("meet:page")).not.toBeNull();
+  expect(removals.deletionProblems(s.callsDir)).toEqual([expect.stringContaining("Archive recording meet:page changed")]);
+});
+
+test("committed deletion replay verifies the identity of each staged directory", () => {
+  const s = setup();
+  s.published("page", "meet:page");
+  const stage = stageCommit(s, ["page"]);
+  // Change the immutable recording data in place so the old directory identity still matches.
+  makeCall(stage, "page", { "events.jsonl": [event("call.joined", NOW - 1001)], "kept": "replacement" });
+  removals.finishPendingRemovals(s.callsDir, s.deps.log, s.store);
+  expect(readFileSync(join(stage, "page", "kept"), "utf8")).toBe("replacement");
+  expect(s.store.row("meet:page")).not.toBeNull();
+  expect(removals.deletionProblems(s.callsDir)).toEqual([expect.stringContaining("Staged recording page changed")]);
+});
+
+test("a missing marker on a published group member defers the entire deletion", () => {
+  const s = setup();
+  s.published("page", "meet:page");
+  const member = s.published("rejoin", "meet:rejoin");
+  rmSync(join(member, "db.json"));
+  expect(removeCall(s.deps, "page", undefined, ["page", "rejoin"])).toMatchObject({ ok: false, status: 503, error: expect.stringContaining("ownership") });
+  expect(readdirSync(s.callsDir).sort()).toEqual(["page", "rejoin"]);
+  expect(s.db.query("SELECT id FROM calls ORDER BY id").all()).toEqual([{ id: "meet:page" }, { id: "meet:rejoin" }]);
+});
+
+test("a marker refused for an id collision cannot delete the other recording", () => {
+  const s = setup();
+  s.published("page", "meet:page");
+  makeCall(s.callsDir, "rejoin", {
+    "done.json": { status: "published" }, "transcript.json": transcript,
+    "db.json": { id: "meet:page", error: "meet:page already belongs to page" },
+  });
+  expect(removeCall(s.deps, "rejoin")).toMatchObject({ ok: false, status: 503, error: expect.stringContaining("ownership") });
+  expect(readdirSync(s.callsDir).sort()).toEqual(["page", "rejoin"]);
+  expect(s.db.query("SELECT id FROM calls").all()).toEqual([{ id: "meet:page" }]);
+});
+
+test("a successful marker still needs to match the recording that owns its archive row", () => {
+  const s = setup();
+  s.published("page", "meet:page");
+  const text = JSON.stringify({ ...transcript, meetingDate: new Date(NOW + 1000).toISOString() });
+  const hash = createHash("sha256").update(text).digest("hex");
+  makeCall(s.callsDir, "rejoin", { "done.json": { status: "published" }, "transcript.json": text, "db.json": { id: "meet:page", hash } });
+  expect(removeCall(s.deps, "rejoin")).toMatchObject({ ok: false, status: 503, error: expect.stringContaining("ownership") });
+  expect(readdirSync(s.callsDir).sort()).toEqual(["page", "rejoin"]);
+  expect(s.store.row("meet:page")).not.toBeNull();
+});
+
+test("an unresolved published duplicate defers deletion before any directory moves", () => {
+  const s = setup();
+  s.published("page", "meet:page");
+  const copy = s.published("copy", "meet:copy");
+  rmSync(join(copy, "db.json"));
+  s.db.run("UPDATE calls SET hidden = 1, duplicate_of = 'meet:page' WHERE id = 'meet:copy'");
+  expect(removeCall(s.deps, "page")).toMatchObject({ ok: false, status: 503, error: expect.stringContaining("copy") });
+  expect(readdirSync(s.callsDir).sort()).toEqual(["copy", "page"]);
+  expect(s.db.query("SELECT id FROM calls").all()).toHaveLength(2);
+});
+
+test("an unfinished rollback reserves its original name until a live retry restores it", async () => {
+  const s = setup();
+  const stage = join(s.callsDir, ".deleting-abcd");
+  mkdirSync(stage);
+  writeFileSync(join(stage, "delete.json"), JSON.stringify({ names: ["page"], ids: [], at: NOW }));
+  makeCall(stage, "page", { "done.json": { status: "empty" }, "kept": "original" });
+  mkdirSync(join(s.callsDir, "page"));
+  removals.recoverRemovals(s.callsDir, s.deps.log, s.ingest);
+  rmSync(join(s.callsDir, "page"), { recursive: true });
+  expect(s.ingest.handleEvent(event("call.joined", NOW + 1000)).status).toBe(503);
+  expect(existsSync(join(s.callsDir, "page"))).toBe(false);
+  removals.recoverRemovals(s.callsDir, s.deps.log, s.ingest);
+  expect(readFileSync(join(s.callsDir, "page", "kept"), "utf8")).toBe("original");
+  expect(s.ingest.handleEvent(event("call.joined", NOW + 1000)).status).toBe(200);
+  await cleaned(s.callsDir);
+});
+
+test("a failed deletion rollback cannot be replayed as a committed archive deletion", () => {
+  const s = setup();
+  s.published("page", "meet:page");
+  const page = join(s.callsDir, "page");
+  s.store.deleteCalls = () => {
+    const stage = readdirSync(s.callsDir).find((name) => name.startsWith(".delete-commit-"))!;
+    const blocked = join(s.callsDir, stage.replace(".delete-commit-", ".deleting-"));
+    mkdirSync(blocked);
+    writeFileSync(join(blocked, ".obstacle"), "");
+    mkdirSync(page);
+    throw new Error("SQLITE_BUSY");
+  };
+  expect(removeCall(s.deps, "page")).toMatchObject({ ok: false, status: 503 });
+  removals.finishPendingRemovals(s.callsDir, s.deps.log, deletionStore(s.db));
+  expect(s.store.row("meet:page")).not.toBeNull();
+  rmSync(page, { recursive: true });
+  expect(s.ingest.handleEvent(event("call.joined", NOW + 1000)).status).toBe(503);
+  removals.recoverRemovals(s.callsDir, s.deps.log, s.ingest, false);
+  expect(existsSync(join(page, "transcript.json"))).toBe(true);
+});
+
+test("a malformed deletion stage does not block the archive or unrelated outbox work", async () => {
+  const s = setup();
+  const stage = join(s.callsDir, ".delete-commit-a-invalid");
+  mkdirSync(stage);
+  writeFileSync(join(stage, "delete.json"), "{");
+  s.published("page", "meet:page");
+  const valid = stageCommit(s, ["page"], "b-valid");
+  makeCall(s.callsDir, "unrelated", { "done.json": { status: "published" }, "db.json": { pending: true }, "transcript.json": transcript });
+  const store = new Store({ dbPath: ":memory:", callsDir: s.callsDir, open: () => s.db, log: s.deps.log });
+  try {
+    store.start();
+    await store.outbox.idle();
+    expect(store.status()).toMatchObject({ state: "ok", error: expect.stringContaining(".delete-commit-a-invalid") });
+    expect(store.db()?.query("SELECT id FROM calls").all()).toEqual([{ id: "meet:unrelated" }]);
+    expect(existsSync(stage)).toBe(true);
+    expect(existsSync(valid)).toBe(false);
+  } finally { await store.stop(); }
+});
+
+test("deletion recovery leaves symlinked operation directories and their targets untouched", () => {
+  const s = setup();
+  const outside = mkdtempSync(join(root, "outside-"));
+  const stage = join(s.callsDir, ".deleting-linked");
+  const target = makeCall(outside, "page", { "done.json": { status: "empty" } });
+  writeFileSync(join(outside, "delete.json"), JSON.stringify({ names: ["page"], ids: [], at: NOW }));
+  symlinkSync(outside, stage);
+  removals.recoverRemovals(s.callsDir, s.deps.log, s.ingest);
+  expect(existsSync(target)).toBe(true);
+  expect(existsSync(stage)).toBe(true);
+  expect(existsSync(join(s.callsDir, "page"))).toBe(false);
+});
+
+test.each([undefined, 2])("legacy committed journals retain staged recordings and report a problem (version %s)", (version) => {
+  const s = setup();
+  s.published("page", "meet:page");
+  const stage = stageCommit(s, ["page"]);
+  const data = version === undefined ? { names: ["page"], ids: ["meet:page"], at: NOW }
+    : { version, members: [{ name: "page" }], at: NOW };
+  writeFileSync(join(stage, "delete.json"), JSON.stringify(data));
+  removals.recoverRemovals(s.callsDir, s.deps.log, s.ingest);
+  removals.finishPendingRemovals(s.callsDir, s.deps.log, s.store);
+  expect(existsSync(join(stage, "page", "transcript.json"))).toBe(true);
+  expect(s.store.row("meet:page")).not.toBeNull();
+  expect(removals.deletionProblems(s.callsDir)).toEqual([expect.stringContaining("Unbound legacy deletion journal")]);
+});
+
+test("row verification is atomic across all members and permits an already committed deletion", () => {
+  const s = setup();
+  for (const name of ["page", "rejoin"]) s.published(name, `meet:${name}`);
+  const archive = s.store.archive();
+  const rows = [s.store.row("meet:page")!, s.store.row("meet:rejoin")!];
+  s.db.run("UPDATE calls SET transcript_hash = 'changed' WHERE id = 'meet:rejoin'");
+  expect(() => s.store.deleteCalls(archive, rows)).toThrow("changed since deletion was staged");
+  expect(s.store.row("meet:page")).toEqual(rows[0]);
+  expect(s.store.row("meet:rejoin")).not.toBeNull();
+  const current = [s.store.row("meet:page")!, s.store.row("meet:rejoin")!];
+  expect(s.store.deleteCalls(archive, current).sort()).toEqual(["meet:page", "meet:rejoin"]);
+  expect(s.store.deleteCalls(archive, current)).toEqual([]);
+});
+
+test("an outbox candidate whose marker is replaced while yielding is checked again before skipping unchanged bytes", async () => {
+  const s = setup();
+  for (const name of ["a-trigger", "page"]) s.published(name, `meet:${name}`);
+  const [triggerName, replacedName] = readdirSync(s.callsDir) as [string, string];
+  const trigger = join(s.callsDir, triggerName, "db.json");
+  writeFileSync(trigger, JSON.stringify({ id: `meet:${triggerName}`, pending: true }));
+  const ingested: string[] = [];
+  const outbox = new Outbox({
+    callsDir: s.callsDir, db: () => s.db, now: () => NOW, log: s.deps.log,
+    onIngested: (id) => {
+      ingested.push(id);
+      if (id !== `meet:${triggerName}`) return;
+      expect(removeCall(s.deps, replacedName)).toEqual({ ok: true, removed: [replacedName] });
+      // A replacement can publish identical bytes. The old successful marker must not hide its new request.
+      makeCall(s.callsDir, replacedName, { "done.json": { status: "published" }, "transcript.json": transcript,
+        "db.json": { pending: true } });
+    },
+  });
+  await outbox.run();
+  expect(ingested).toEqual([`meet:${triggerName}`, `meet:${replacedName}`]);
+  expect(s.store.row(`meet:${replacedName}`)).not.toBeNull();
+  await cleaned(s.callsDir);
 });

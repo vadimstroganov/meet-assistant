@@ -2,26 +2,33 @@
 // service adds just which page it is finishing right now and, best effort, which calls the database hides (found by
 // the id in db.json; a hidden call is left out of the list and its detail says so).
 //
-// A directory is a meeting only when a call was actually joined in it (a `call.joined` event, or a published
-// transcript). Pages that never joined (Meet's home page, a lobby) are not listed, and neither is one the pipeline
-// found `not_joined`, nor an earlier part in which nobody spoke (the meeting went on in the next one). A finished
+// A directory is a recording only when a call was joined in it (a `call.joined` event, or a published
+// transcript). Lobbies and empty continuations without a leave are omitted. A finished
 // directory changes only when it is renamed, so its summary is cached until one of its files does; a directory still
 // recording is read again each time, skipping the captions that make up most of it.
 
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CALL_ID, DEFAULT_LANGUAGE, callLanguage, type CallDetail, type CallNotes, type CallSummary, type NotesState } from "../../extension/src/shared";
+import { DEFAULTS } from "../config";
 import { rosterRemotes } from "./attribution";
-import { readLines } from "./files";
+import { readJson, readLines } from "./files";
+import { groupHasTranscript, groupNotesEligible, groupStateFor, readGroupNotes, storedGroupNotes } from "./group-notes";
 import { LATE_AUDIO } from "./ingest";
+import { GROUP_BOUNDARY, groupRecordings, mergedDetail, recordingIdentities, type GroupBoundary, type Recording } from "./meeting-groups";
 import { earlyOfMeeting, meetingChange } from "./parts";
 import { STREAM_INDEX, cleanTitle, latestCallLanguage, latestCallTitle, meetingCodeOf, toMarkdown, type Transcript } from "./pipeline";
+import { recordingIdentity } from "./recording-id";
 
 export interface Runtime {
   current: string | null; // the page being finished right now
   queued: readonly string[]; // pages waiting to be finished
   selfName: string; // the configured display name, for calls whose join did not carry one
   now?: number;
+  mergeGapMinutes?: number;
+  perRecording?: boolean;
+  groupNotesOffReason?: string | null;
 }
 
 interface Event { t: number; name: string; data: Record<string, unknown> }
@@ -31,12 +38,29 @@ interface Retry { nextAt?: number; error?: string }
 // A call id names a directory under CALLS_DIR only when it matches CALL_ID; nothing else ever becomes a path.
 export const callId = (value: unknown): string | null => (typeof value === "string" && CALL_ID.test(value) ? value : null);
 
-function readJson<T>(path: string): T | null {
-  try {
-    return JSON.parse(readFileSync(path, "utf8")) as T;
-  } catch {
-    return null;
-  }
+export const pageOf = (name: string): string => name.replace(/~\d+$/u, "");
+// The directories of one page, oldest first: `<page>~1`, `<page>~2`, ..., then `<page>` itself (the newest part).
+export const partSuffix = (name: string): number => {
+  const m = /~(\d+)$/u.exec(name);
+  return m === null ? Infinity : Number(m[1]);
+};
+
+/**
+ * The part number of directory `name`: its part.json, else inferred from the page's directories before it (a reopen
+ * cut short before part.json was written must not take part 1's id): one more than the previous directory's part, the
+ * same when that one never joined a call or nobody spoke in it (its number is not used up, parts.ts continuation).
+ */
+export function partOf(callsDir: string, name: string, names: readonly string[]): number {
+  const own = readJson<{ part?: unknown }>(join(callsDir, name, "part.json"))?.part;
+  if (typeof own === "number" && Number.isInteger(own) && own >= 1) return own;
+  const page = pageOf(name);
+  const siblings = names.filter((n) => pageOf(n) === page).sort((a, b) => partSuffix(a) - partSuffix(b));
+  const at = siblings.indexOf(name);
+  if (at <= 0) return 1;
+  const previous = siblings[at - 1]!;
+  const previousPart = partOf(callsDir, previous, siblings.slice(0, at));
+  const previousStatus = readJson<{ status?: unknown }>(join(callsDir, previous, "done.json"))?.status;
+  return previousStatus === "not_joined" || previousStatus === "empty" ? previousPart : previousPart + 1;
 }
 
 // Only these events matter here. A long call's events.jsonl is mostly captions: a line is parsed only when it names
@@ -56,7 +80,7 @@ function readEvents(path: string): Event[] {
     if (!MARKERS.some((marker) => line.includes(marker))) continue;
     try {
       const e = JSON.parse(line) as Event;
-      if (typeof e.t === "number" && WANTED.has(e.name) && typeof e.data === "object" && e.data !== null) out.push(e);
+      if (Number.isFinite(e.t) && WANTED.has(e.name) && typeof e.data === "object" && e.data !== null) out.push(e);
     } catch {
       // a torn last line
     }
@@ -108,13 +132,29 @@ const oneLine = (text: unknown): string | undefined =>
   typeof text === "string" && text.trim() !== "" ? text.trim().split("\n")[0]!.slice(0, 200) : undefined;
 
 // Everything about a directory except what depends on the moment and on the finishing queue.
-interface Base { listable: boolean; summary: Omit<CallSummary, "status" | "durationMs">; done: Done | null; retry: Retry | null; exactMs: number | null; dbId: string | null }
+interface Base {
+  identity: string | null;
+  legacyStart: number;
+  notesDigest: string | null;
+  listable: boolean;
+  groupOnly: boolean;
+  summary: Omit<CallSummary, "status" | "durationMs">;
+  done: Done | null;
+  retry: Retry | null;
+  exactMs: number | null;
+  dbId: string | null;
+  boundary: GroupBoundary | null;
+}
 
 // An earlier part (`<page>~n`, parts.ts) in which nobody said anything: the user waited alone before the meeting began,
 // and the call that followed in the same tab is the meeting, under the same part number.
 const EARLIER_PART = /~\d+$/u;
 
-function readBase(dir: string, id: string, selfName: string): Base {
+function digest(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function readBase(dir: string, id: string, selfName: string, identity: string | null): Base {
   const done = readJson<Done>(join(dir, "done.json"));
   const published = done?.status === "published";
   // Only the directory's first meeting: another one joined in the same tab (parts.ts meetingChange) becomes a part of
@@ -124,9 +164,20 @@ function readBase(dir: string, id: string, selfName: string): Base {
   const early = change === null ? new Set<Event>() : earlyOfMeeting(recorded, change.t);
   const events = change === null ? recorded : recorded.filter((e) => !(e.t >= change.t) && !early.has(e));
   const joined = events.find((e) => e.name === "call.joined");
-  const listable = (joined !== undefined || published) && done?.status !== "not_joined" && !(done?.status === "empty" && EARLIER_PART.test(id));
+  const joinedSelfName = typeof joined?.data.selfName === "string" ? joined.data.selfName : undefined;
+  const boundary = readJson<GroupBoundary>(join(dir, GROUP_BOUNDARY));
+  // Keep actual empty visits after a same-tab rejoin. A silent continuation without a leave remains omitted.
+  const left = events.some(e => e.t >= (joined?.t ?? Infinity) && (e.name === "call.ended" || e.name === "capture.stopped"));
+  const groupOnly = done?.status === "empty" && EARLIER_PART.test(id) && !boundary;
+  const listable = (joined !== undefined || published) && done?.status !== "not_joined" &&
+    (!groupOnly || left);
   const transcript = published ? readJson<Transcript>(join(dir, "transcript.json")) : null;
-  const code = (typeof joined?.data.code === "string" ? joined.data.code : null) ?? meetingCodeOf(events);
+  const notesDigest = transcript && Array.isArray(transcript.turns) ? digest([
+    transcript.turns.map(t => [t?.speakerName, t?.text, t?.startTime, t?.endTime, t?.via]),
+    Array.isArray(transcript.gaps) ? transcript.gaps.map(g => [g?.startTime, g?.endTime, g?.reason]) : undefined,
+  ]) : null;
+  const code = (typeof joined?.data.code === "string" ? joined.data.code : null) ?? meetingCodeOf(events) ??
+    (transcript?.meetingLink ? meetingCodeOf([{ data: { url: transcript.meetingLink } }]) : null);
   // The pipeline counts the call from its first join, so the list does too.
   let endedAt: number | null = null;
   for (const e of events) {
@@ -136,9 +187,12 @@ function readBase(dir: string, id: string, selfName: string): Base {
   // The meeting before another one's join ended there at the latest, as the pipeline ends it (callEnd).
   if (change !== null && endedAt === null) endedAt = change.t;
   const span = listable && (done !== null || joined === undefined) ? audioSpan(dir) : { first: null, last: null };
-  const startedAt = joined?.t ?? span.first ?? statSync(dir).mtimeMs;
   // The pipeline's own bounds of the call (debug.json, written with done.json).
   const debug = done !== null ? readJson<{ callStartMs?: number; callEndMs?: number; callEnd?: { by?: unknown } }>(join(dir, "debug.json")) : null;
+  const transcriptStart = Date.parse(transcript?.meetingDate ?? "");
+  const startedAt = joined?.t ?? (Number.isFinite(transcriptStart) ? transcriptStart : undefined) ??
+    (Number.isFinite(debug?.callStartMs) ? debug!.callStartMs : undefined) ?? span.first ?? statSync(join(dir, done !== null ? "done.json" : ".")).mtimeMs;
+  const legacyStart = Math.round(joined?.t ?? span.first ?? debug?.callStartMs ?? startedAt);
   const pipelineEnd = Number.isFinite(debug?.callEndMs) ? debug!.callEndMs! : null;
   // A finished call closed for silence has no end event: it ended where the pipeline ended it (a minute after its last
   // voice, before a laptop's sleep), else with its last audio. One the pipeline cut before a night asleep or at the
@@ -151,14 +205,15 @@ function readBase(dir: string, id: string, selfName: string): Base {
   if (done !== null && endedAt === null) endedAt = pipelineEnd ?? span.last ?? statSync(join(dir, "done.json")).mtimeMs;
   // A title given after the call was finished waits in late-events.jsonl (a done page keeps new events aside).
   const late = done !== null ? readEvents(join(dir, "late-events.jsonl")) : [];
-  const title = transcript?.title ?? latestCallTitle([...events, ...late]) ?? cleanTitle(typeof joined?.data.title === "string" ? joined.data.title : "", code);
+  const title = (typeof transcript?.title === "string" ? transcript.title : undefined) ?? latestCallTitle([...events, ...late]) ?? cleanTitle(typeof joined?.data.title === "string" ? joined.data.title : "", code);
   // The language it was transcribed in, or will be; a choice kept aside after the finish changed nothing. A transcript
   // from before languages has none.
   const language = transcript !== null ? callLanguage(transcript.language) : latestCallLanguage(events);
   let participants: string[];
-  if (transcript !== null) participants = transcript.participants.map((p) => p.name);
+  if (transcript !== null) participants = (Array.isArray(transcript.participants) ? transcript.participants : [])
+    .map(p => p?.name).filter(name => typeof name === "string");
   else {
-    const self = (typeof joined?.data.selfName === "string" && joined.data.selfName) || selfName || null;
+    const self = joinedSelfName || selfName || null;
     const rosters = events.filter((e) => e.name === "roster").map((e) => (Array.isArray(e.data.names) ? e.data.names.filter((n): n is string => typeof n === "string") : []));
     const devices = events.filter((e) => e.name === "meet.device" && typeof e.data.name === "string").map((e) => e.data.name as string);
     participants = rosterRemotes([...rosters, devices], self, new Set());
@@ -167,11 +222,16 @@ function readBase(dir: string, id: string, selfName: string): Base {
   const exactMs = transcript === null ? null
     : Number.isFinite(debug?.callStartMs) && Number.isFinite(debug?.callEndMs) ? debug!.callEndMs! - debug!.callStartMs! : transcript.duration * 60_000;
   return {
+    identity,
+    legacyStart,
+    notesDigest,
     listable,
+    groupOnly,
     done,
     retry: done === null ? readJson<Retry>(join(dir, "attempts.json")) : null,
-    exactMs,
+    exactMs: Number.isFinite(exactMs) ? exactMs : null,
     dbId: dbIdOf(dir),
+    boundary,
     summary: {
       id,
       part: readJson<{ part?: number }>(join(dir, "part.json"))?.part ?? 1,
@@ -180,7 +240,7 @@ function readBase(dir: string, id: string, selfName: string): Base {
       startedAt: Math.round(startedAt),
       endedAt: endedAt === null ? null : Math.round(endedAt),
       participants,
-      turns: transcript?.turns.length ?? 0,
+      turns: Array.isArray(transcript?.turns) ? transcript.turns.length : 0,
       ...(language !== null && language !== DEFAULT_LANGUAGE ? { language } : {}),
     },
   };
@@ -190,6 +250,7 @@ const DONE_STATUS: Record<string, CallSummary["status"]> = { published: "ready",
 
 function withStatus(base: Base, rt: Runtime): CallSummary {
   const s: CallSummary = { ...base.summary, status: "recording", durationMs: null };
+  if (base.identity) recordingIdentities.set(s, base.identity);
   const id = s.id;
   if (base.done !== null) {
     s.status = DONE_STATUS[base.done.status ?? ""] ?? "failed";
@@ -210,7 +271,8 @@ function withStatus(base: Base, rt: Runtime): CallSummary {
 }
 
 const cache = new Map<string, { key: string; base: Base }>();
-const FILES = ["done.json", "transcript.json", "events.jsonl", "late-events.jsonl", "attempts.json", "part.json", "db.json"];
+const FILES = ["done.json", "transcript.json", "events.jsonl", "late-events.jsonl", "attempts.json", "part.json", "db.json",
+  "debug.json", GROUP_BOUNDARY];
 
 // Renames write through a temporary file, so the inode changes even when size and mtime would not.
 function fingerprint(dir: string, selfName: string): string {
@@ -229,14 +291,16 @@ function baseOf(callsDir: string, id: string, selfName: string): Base | null {
   if (callId(id) === null) return null;
   const dir = join(callsDir, id);
   try {
-    if (!statSync(dir).isDirectory()) return null;
+    if (!lstatSync(dir).isDirectory()) return null;
   } catch {
     return null;
   }
-  const key = fingerprint(dir, selfName);
+  // Re-read the identity even when the file fingerprints match (a replacement can reuse their inodes).
+  const identity = recordingIdentity(dir);
+  const key = `${identity ?? ""}|${fingerprint(dir, selfName)}`;
   let entry = cache.get(dir);
   if (entry?.key !== key) {
-    entry = { key, base: readBase(dir, id, selfName) };
+    entry = { key, base: readBase(dir, id, selfName, identity) };
     cache.set(dir, entry);
   }
   return entry.base;
@@ -264,28 +328,87 @@ export function titleTime(callsDir: string, id: string, now: number): number {
  */
 export function listCalls(callsDir: string, limit: number, rt: Runtime, hidden?: HiddenLookup): CallSummary[] {
   if (!existsSync(callsDir)) return [];
-  const calls: CallSummary[] = [];
-  const present = new Set<string>();
+  const recordings: Recording[] = [];
+  const names = readdirSync(callsDir).filter(id => callId(id) !== null);
+  const read = recordingListing(callsDir, rt, hidden);
+  for (const id of names) {
+    const entry = read(id);
+    if (entry?.listable && !entry.hidden) recordings.push(entry.recording);
+  }
+  const present = new Set(names.map(id => join(callsDir, id)));
+  for (const dir of cache.keys()) if (dirname(dir) === callsDir && !present.has(dir)) cache.delete(dir);
+  const summaries = rt.perRecording ? recordings.filter(r => !r.groupOnly).map(r => r.summary)
+    : groupRecordings(recordings, rt.mergeGapMinutes ?? DEFAULTS.mergeGapMinutes);
+  return summaries.sort((a, b) => b.startedAt - a.startedAt || a.id.localeCompare(b.id)).slice(0, Math.max(0, limit));
+}
+
+/** Take one visibility snapshot and let the caller set the pace of directory reads. */
+function recordingListing(callsDir: string, rt: Runtime, hidden?: HiddenLookup) {
   let hiddenIds: ReadonlyMap<string, HiddenInfo> | null = null;
   try {
     hiddenIds = hidden?.() ?? null;
   } catch {
     // best effort: the list stays directory-based
   }
-  for (const id of readdirSync(callsDir)) {
-    if (callId(id) === null) continue;
-    present.add(join(callsDir, id));
+  return (id: string) => {
     try {
       const base = baseOf(callsDir, id, rt.selfName);
-      if (base === null || !base.listable) continue;
-      if (base.dbId !== null && hiddenIds?.has(base.dbId) === true) continue;
-      calls.push(withStatus(base, rt));
+      if (base === null) return null;
+      const recording: Recording = { summary: withStatus(base, rt), boundary: base.boundary, groupOnly: base.groupOnly,
+        canGroup: !hidden || hiddenIds !== null || base.dbId === null };
+      return { recording, listable: base.listable,
+        hidden: base.dbId !== null && hiddenIds?.has(base.dbId) === true };
     } catch {
-      // a directory changing under us (renamed to a part, audio expiring) is listed on the next call
+      return null; // A directory can move into an earlier part or lose audio while being read.
     }
+  };
+}
+
+/** An old member URL still opens its meeting. A hidden recording has its own detail. */
+export function meetingSummary(callsDir: string, id: string, rt: Runtime, hidden?: HiddenLookup): CallSummary | null {
+  if (callId(id) === null) return null;
+  if (!rt.perRecording) {
+    const meeting = listCalls(callsDir, Infinity, rt, hidden).find(s => s.id === id || s.parts?.includes(id));
+    if (meeting) return meeting;
   }
-  for (const dir of cache.keys()) if (dirname(dir) === callsDir && !present.has(dir)) cache.delete(dir);
-  return calls.sort((a, b) => b.startedAt - a.startedAt || a.id.localeCompare(b.id)).slice(0, Math.max(0, limit));
+  const base = baseOf(callsDir, id, rt.selfName);
+  return base?.listable && !base.groupOnly ? withStatus(base, rt) : null;
+}
+
+export function groupNotesFor(callsDir: string, summary: CallSummary, rt: Runtime) {
+  const membership = summary.guard?.digest;
+  if (!membership) throw new Error("Cannot identify the meeting's recordings.");
+  const members = (summary.parts ?? [summary.id]).map(id => baseOf(callsDir, id, rt.selfName));
+  const memberInput = (base: Base | null, key: string | null | undefined) => {
+    if (!base) return null;
+    if (recordingSkipped(callsDir, base.summary.id)) return [key, "skipped"];
+    return [key, base.done?.status, base.notesDigest, null,
+      base.done?.status === "failed" ? base.summary.endedAt : undefined];
+  };
+  // Keep the reserved revision slot in the shared input format.
+  const hash = digest(members.map(base => memberInput(base, base?.identity)));
+  const dir = join(callsDir, summary.id);
+  const saved = storedGroupNotes(dir, membership);
+  if (saved?.membership === membership) return groupStateFor(saved, hash, membership);
+  if (!members.every(base => base?.identity?.startsWith("legacy:"))) return groupStateFor(null, hash, membership);
+
+  // Recover already generated notes from the earlier layouts only for the same transcript input.
+  const oldKeys = members.map(base => base && JSON.stringify([pageOf(base.summary.id), base.summary.part, base.summary.startedAt]));
+  const oldMembership = digest(oldKeys);
+  const old = storedGroupNotes(dir, oldMembership);
+  if (old?.state === "ready" && old.membership === oldMembership) {
+    const oldHash = digest(members.map((base, i) => memberInput(base, oldKeys[i])));
+    if (old.hash === oldHash) return groupStateFor({ ...old, membership: undefined }, hash, membership, oldHash);
+  }
+  const legacyHash = digest(members.map(base => [
+    base && pageOf(base.summary.id), base?.legacyStart, base?.done?.status, base?.notesDigest,
+    null, base?.done?.status === "failed" ? base.summary.endedAt : undefined,
+  ]));
+  return groupStateFor(saved, hash, membership, legacyHash);
+}
+
+export function recordingSkipped(callsDir: string, id: string): boolean {
+  return readJson<{ skipped?: boolean }>(join(callsDir, id, "db.json"))?.skipped === true;
 }
 
 // ---- the database's side of a call ----------------------------------------------------------------------------------
@@ -340,9 +463,42 @@ export function lateAudio(dir: string): { startTime: number; endTime: number }[]
  * database id.
  */
 export function readCall(callsDir: string, id: string, rt: Runtime, notes?: NotesLookup, hidden?: HiddenLookup): CallDetail<Transcript> | null {
-  const summary = callSummary(callsDir, id, rt);
+  const summary = meetingSummary(callsDir, id, rt, hidden);
   if (summary === null) return null;
-  const dir = join(callsDir, id);
+  if (!summary.parts) return recordingDetail(callsDir, summary, notes, hidden);
+  const detail = combinedDetail(callsDir, summary, rt);
+  if (!detail) return null;
+  if (summary.guard && groupHasTranscript(summary)) {
+    const state = groupNotesFor(callsDir, summary, rt);
+    const eligible = groupNotesEligible(summary, state, rt.now ?? Date.now());
+    Object.assign(detail, readGroupNotes(state, !!rt.groupNotesOffReason, eligible));
+  }
+  return detail;
+}
+
+export function readGroupNotesInput(callsDir: string, summary: CallSummary, rt: Runtime): CallDetail<Transcript> | null {
+  return combinedDetail(callsDir, summary, rt, true);
+}
+
+function combinedDetail(callsDir: string, summary: CallSummary, rt: Runtime, omitSkipped = false): CallDetail<Transcript> | null {
+  const members: CallDetail<Transcript>[] = [];
+  for (const part of summary.parts ?? [summary.id]) {
+    if (omitSkipped && recordingSkipped(callsDir, part)) continue;
+    const member = callSummary(callsDir, part, rt);
+    if (member === null) return null;
+    members.push(recordingDetail(callsDir, member));
+  }
+  const first = members[0]?.summary;
+  const inputSummary = omitSkipped && first
+    ? { ...summary, title: first.title, startedAt: first.startedAt, language: first.language,
+      durationMs: members.reduce((total, member) => total + (member.summary.durationMs ?? 0), 0),
+      participants: [...new Set(members.flatMap(m => m.summary.participants))] }
+    : summary;
+  return mergedDetail(inputSummary, members);
+}
+
+function recordingDetail(callsDir: string, summary: CallSummary, notes?: NotesLookup, hidden?: HiddenLookup): CallDetail<Transcript> {
+  const dir = join(callsDir, summary.id);
   const detail: CallDetail<Transcript> = { summary, transcript: readJson<Transcript>(join(dir, "transcript.json")) };
   const dbId = dbIdOf(dir);
   if (dbId !== null) detail.dbId = dbId;
@@ -372,9 +528,15 @@ export function readCall(callsDir: string, id: string, rt: Runtime, notes?: Note
  * transcript.md, followed by the call's AI notes when there are any. The stretches that arrived too late for the
  * transcript (lateAudio) came after the file was written: with any, it is made again from transcript.json with them.
  */
-export function callMarkdown(callsDir: string, id: string, rt: Runtime, notes?: NotesLookup): string | null {
-  const summary = callSummary(callsDir, id, rt);
+export function callMarkdown(callsDir: string, id: string, rt: Runtime, notes?: NotesLookup, hidden?: HiddenLookup): string | null {
+  const summary = meetingSummary(callsDir, id, rt, hidden);
   if (summary === null) return null;
+  if (summary.parts) {
+    const detail = readCall(callsDir, summary.id, rt, notes, hidden);
+    if (!detail?.transcript) return null;
+    const text = toMarkdown(detail.transcript, detail.lateAudio, detail.breaks);
+    return detail.notes ? `${text}\n${notesMarkdown(detail.notes)}` : text;
+  }
   let text: string;
   try {
     text = readFileSync(join(callsDir, id, "transcript.md"), "utf8");

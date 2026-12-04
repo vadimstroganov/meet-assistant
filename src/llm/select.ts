@@ -89,6 +89,7 @@ export async function resolveProvider(cfg: ProviderConfig, deps: ProviderDeps): 
 
 /** A Summarizer that resolves `llm_provider` on first use (the CLI builds it synchronously). */
 export class ResolvingSummarizer implements Summarizer {
+  readonly managesAttempts = true as const;
   private resolution: Promise<Resolution> | null = null;
 
   constructor(private cfg: ProviderConfig, private deps: ProviderDeps) {}

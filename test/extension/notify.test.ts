@@ -116,3 +116,33 @@ test("a stored state from an older build is only trusted in its own shape", asyn
   expect(isSeen({ calls: {} })).toBe(false);
   expect(isSeen("x")).toBe(false);
 });
+
+test("a finished meeting is announced once across a grouped same-tab rejoin", () => {
+  const original = call("mu0abc-def", "ready", { startedAt: NOW + 1000, endedAt: NOW + MIN });
+  const first = diffCalls(diffCalls(null, [], NOW).seen, [original], NOW + MIN);
+  expect(first.notify.map(c => c.id)).toEqual([original.id]);
+  const group = { ...original, id: "mu0abc-def~1", parts: ["mu0abc-def~1", "mu0abc-def"], status: "recording" as const, endedAt: null };
+  const live = diffCalls(first.seen, [group], NOW + 2 * MIN);
+  expect(live.notify).toEqual([]);
+  const ready = diffCalls(live.seen, [{ ...group, status: "ready", endedAt: NOW + 3 * MIN }], NOW + 3 * MIN);
+  expect(ready.notify).toEqual([]);
+});
+
+test("splitting a finished group doesn't announce the older recording again", () => {
+  const original = call("first", "ready", { startedAt: NOW + 1000, endedAt: NOW + MIN });
+  const later = call("later", "ready", { startedAt: NOW + 2 * MIN, endedAt: NOW + 3 * MIN });
+  const group = { ...original, endedAt: later.endedAt, parts: [original.id, later.id] };
+  const seen = diffCalls(null, [], NOW).seen;
+  const first = diffCalls(seen, [group], NOW + 3 * MIN);
+  expect(callNotices(first.notify)[0]?.message).toContain("2 recordings");
+  const split = diffCalls(first.seen, [later, original], NOW + 4 * MIN);
+  expect(split.notify).toEqual([]);
+});
+
+test("separately listed same-tab visits sharing an unused part number remain distinct", () => {
+  const empty = call("mu0abc-def~1", "empty", { startedAt: NOW + 1000, endedAt: NOW + 20_000, durationMs: 19_000, participants: [] });
+  const ready = call("mu0abc-def", "ready", { startedAt: NOW + MIN, endedAt: NOW + 2 * MIN });
+  const first = diffCalls(diffCalls(null, [], NOW).seen, [ready, empty], NOW + 2 * MIN);
+  expect(first.notify.map(c => c.id)).toEqual([ready.id]);
+  expect(diffCalls(first.seen, [ready, empty], NOW + 3 * MIN).notify).toEqual([]);
+});

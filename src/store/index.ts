@@ -25,6 +25,8 @@ import type { ServiceStatusExtras } from "../../extension/src/shared";
 import type { DaemonContext, StoreHandle } from "../daemon/main";
 import { migrate, openDb } from "../db/index";
 import type { Log } from "../recorder/files";
+import { deletionProblems, finishPendingRemovals, takeRemovalRecoveryHint } from "../recorder/remove";
+import { deletionStore } from "../recorder/removal-store";
 import { ROUTES } from "../recorder/wire-contract";
 import { Outbox, type OutboxCounts } from "./outbox";
 
@@ -83,11 +85,18 @@ export class Store implements StoreHandle {
   private outboxTimer: ReturnType<typeof setInterval> | null = null;
   private wakeTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
+  private removalIds: ReadonlySet<string> = new Set();
 
   constructor(private readonly o: StoreOptions) {
     this.outbox = new Outbox({
       callsDir: o.callsDir,
-      db: () => this.db(),
+      db: () => {
+        const db = this.db();
+        // A pass can yield between candidates. A deletion can leave a new stage before the next write.
+        if (db && takeRemovalRecoveryHint(this.o.callsDir)) this.finishRemovals(db);
+        return db;
+      },
+      removalReserved: (id) => this.removalIds.has(id),
       stillCurrent: () => this.fileChange() === null,
       onDbError: (error) => void this.revalidate(error),
       log: o.log,
@@ -109,6 +118,17 @@ export class Store implements StoreHandle {
   db(): Database | null {
     this.revalidate();
     return this.database;
+  }
+
+  private finishRemovals(db: Database): void {
+    this.removalIds = finishPendingRemovals(this.o.callsDir, this.o.log, deletionStore(db));
+  }
+
+  private runOutbox(): void {
+    const db = this.db();
+    if (db === null) return;
+    this.finishRemovals(db);
+    void this.outbox.run();
   }
 
   // Why the file at db_path is no longer the one the connection was opened on, or null.
@@ -161,7 +181,7 @@ export class Store implements StoreHandle {
     if (this.stopped || this.database === null || this.wakeTimer !== null) return;
     this.wakeTimer = setTimeout(() => {
       this.wakeTimer = null;
-      void this.outbox.run();
+      this.runOutbox();
     }, 0);
   }
 
@@ -178,6 +198,7 @@ export class Store implements StoreHandle {
     const counts: OutboxCounts = this.outbox.status();
     const status: StoreStatus = { state: this.current.state };
     if (this.current.error !== undefined) status.error = this.current.error;
+    else if (deletionProblems(this.o.callsDir).length) status.error = deletionProblems(this.o.callsDir).join("; ");
     else if (counts.lastError !== undefined) status.error = `ingest retrying: ${counts.lastError}`;
     if (counts.pending > 0) status.pending = counts.pending;
     if (counts.failed > 0) status.failed = counts.failed;
@@ -200,13 +221,19 @@ export class Store implements StoreHandle {
     const busyTimeoutMs = Math.max(1, Math.round(this.o.busyTimeoutMs ?? STORE_BUSY_TIMEOUT_MS));
     try {
       const db = this.o.open ? this.o.open(this.o.dbPath, this.o.log) : openAndMigrate(this.o.dbPath, this.o.log, busyTimeoutMs);
-      db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+      try {
+        db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+        this.finishRemovals(db);
+      } catch (error) {
+        db.close();
+        throw error;
+      }
       this.database = db;
       this.identity = this.fileIdentity();
       this.current = { state: "ok" };
       if (this.attempts > 0) this.o.log(`database open at ${this.o.dbPath} after ${this.attempts} failed attempt(s)`);
       this.attempts = 0;
-      this.outboxTimer = setInterval(() => void this.outbox.run(), this.o.outboxEveryMs ?? OUTBOX_EVERY_MS);
+      this.outboxTimer = setInterval(() => this.runOutbox(), this.o.outboxEveryMs ?? OUTBOX_EVERY_MS);
       void this.outbox.run();
     } catch (error) {
       this.attempts++;

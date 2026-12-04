@@ -18,7 +18,13 @@ export interface Notice { id: string; title: string; message: string }
 // An earlier part of a call is renamed `<page>~n` when the user rejoins; the part number stays with it.
 export const callKey = (c: Pick<CallSummary, "id" | "part">): string => `${c.id.replace(/~\d+$/u, "")}#${c.part}`;
 
-export interface Seen { primedAt: number; calls: Record<string, { status: Status; at: number }> }
+interface SeenCall {
+  status: Status;
+  at: number;
+  final?: boolean; // a worthwhile terminal meeting has already been seen
+  covered?: { parts: string[]; through: number };
+}
+export interface Seen { primedAt: number; calls: Record<string, SeenCall> }
 
 export function isSeen(value: unknown): value is Seen {
   if (typeof value !== "object" || value === null) return false;
@@ -32,13 +38,25 @@ export function isSeen(value: unknown): value is Seen {
 export function diffCalls(seen: Seen | null, calls: readonly CallSummary[], now: number): { seen: Seen; notify: CallSummary[] } {
   const next: Seen = { primedAt: seen?.primedAt ?? now, calls: { ...seen?.calls } };
   const notify: CallSummary[] = [];
+  // A split of an already finished group should not announce its historical members as new meetings.
+  const covered = new Map<string, number>();
+  for (const before of Object.values(seen?.calls ?? {})) {
+    if (!before.covered) continue;
+    for (const id of before.covered.parts) covered.set(id, Math.max(before.covered.through, covered.get(id) ?? 0));
+  }
   for (const c of calls) {
-    const key = callKey(c);
+    const pagePart = callKey(c);
+    const previously = next.calls[pagePart];
+    // An empty visit can share its part number with the next recording in that tab.
+    const key = previously && previously.at !== c.startedAt ? `${pagePart}@${c.startedAt}` : pagePart;
     const before = seen?.calls[key];
-    next.calls[key] = { status: c.status, at: c.startedAt };
-    if (seen === null || !TERMINAL.has(c.status)) continue;
-    if (before !== undefined ? TERMINAL.has(before.status) : (c.endedAt ?? c.startedAt) < seen.primedAt) continue;
-    if (c.status === "empty" && !((c.durationMs ?? 0) >= EMPTY_WORTH_MS && c.participants.length > 0)) continue;
+    const end = c.endedAt ?? c.startedAt;
+    const terminal = TERMINAL.has(c.status) && (c.status !== "empty" || ((c.durationMs ?? 0) >= EMPTY_WORTH_MS && c.participants.length > 0));
+    const wasFinal = before !== undefined && before.at === c.startedAt && (before.final ?? TERMINAL.has(before.status));
+    const wasCovered = (covered.get(c.id) ?? -Infinity) >= end;
+    const coverage = terminal && c.parts ? { parts: c.parts, through: end } : before?.covered;
+    next.calls[key] = { status: c.status, at: c.startedAt, final: terminal || wasFinal || wasCovered, ...(coverage && { covered: coverage }) };
+    if (seen === null || !terminal || wasFinal || wasCovered || (before === undefined && end < seen.primedAt)) continue;
     notify.push(c);
   }
   const recent = Object.entries(next.calls).sort((a, b) => b[1].at - a[1].at).slice(0, KEEP_CALLS);
@@ -57,8 +75,9 @@ export function callNotice(c: CallSummary): Notice {
   const id = `call:${c.id}`;
   const title = `“${c.title}”`;
   const length = duration(c.durationMs);
-  const named = length === null ? title : `${title}, ${length}`;
+  const named = [title, length, c.parts && `${c.parts.length} recordings`].filter(Boolean).join(", ");
   if (c.status === "ready") return { id, title: "Transcript ready", message: named };
+  if (c.status === "failed" && c.parts && c.turns > 0) return { id, title: "Some recordings couldn't be transcribed", message: named };
   if (c.status === "failed") return { id, title: "Couldn't prepare the transcript", message: `${title}. The audio is saved and won't be deleted automatically.` };
   return { id, title: "No speech found in the call", message: `${named}. If people were talking, their audio didn't reach the recorder.` };
 }

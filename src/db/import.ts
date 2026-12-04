@@ -54,6 +54,7 @@ const REQUIRED_TABLES_BY_VERSION = [
   { from: 3, tables: ["sentences_trigram"] },
   { from: 4, tables: ["chunks", "summary_vectors", "embed_meta", "query_cache"] },
   { from: 7, tables: ["headline_vectors", "summary_bullets"] },
+  { from: 12, tables: ["archive_identity"] },
 ] as const;
 
 export const CURRENT_REQUIRED_TABLES = REQUIRED_TABLES_BY_VERSION.flatMap((requirement) => [...requirement.tables]);

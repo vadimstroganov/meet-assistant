@@ -74,6 +74,9 @@ first, then call the tool by id.
 - **`Presentation` is not a person** either: it is the audio of a tab or screen the user shared. It owns no task, but
   a speaker filter on it finds what was presented.
 - A chat message is a turn of its own in the transcript, printed as `Name (chat): text`.
+- **Rejoins are separate calls here.** The meetings page shows a room you left and rejoined as one meeting; the
+  tools return each visit as its own call with its own notes. Use `list_calls` with a date and `title` to see them
+  side by side.
 - What the configuration turns off reads as off: with `llm_provider none`, `get_call` reports `summary_state: off`
   for a call that would be waiting for notes, never pending. Notes that exist still read as ready.
 - **Tool errors are in-band**: a normal text result containing JSON `{error: "…"}`, not a protocol error and not

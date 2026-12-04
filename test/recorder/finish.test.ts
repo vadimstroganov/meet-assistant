@@ -162,15 +162,24 @@ test("compression is asked for after a publish (once pruned) and after an empty 
   for (const [name, outcome, expected] of cases) {
     const { callsDir, ingest, logs, disk } = finisherFor(name, async () => result());
     const handed: string[][] = [];
+    const finished: string[] = [];
     const finisher = new Finisher({
       callsDir, config: () => ({ apiKey: "key", selfName: "Vadim Test", language: "ru" }), ingest, disk, log: (l) => logs.push(l),
       run: async () => { if (outcome instanceof Error) throw outcome; return result(outcome); },
       compress: (dir) => handed.push(pcmFiles(dir)),
+      onFinished: (dir) => {
+        expect(json(join(dir, "done.json")).status).toBe(result(outcome instanceof Error ? {} : outcome).status);
+        finished.push(dir);
+        throw new Error("Synthetic notes callback failure");
+      },
     });
     const dir = callDir(callsDir, "page-1");
     if (outcome instanceof Error) writeFileSync(join(dir, "attempts.json"), JSON.stringify({ n: RETRY_DELAYS_MS.length, nextAt: 0 }));
     await finisher.finish("page-1");
     expect([name, handed]).toEqual([name, expected]);
+    expect(finished).toEqual(expected.length ? [dir] : []);
+    expect(existsSync(join(dir, "done.json"))).toBe(true);
+    if (expected.length) expect(logs.some(line => line.includes("Synthetic notes callback failure"))).toBe(true);
   }
 });
 

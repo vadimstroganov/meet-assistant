@@ -148,6 +148,7 @@ export class OpenAiJsonTransport {
 }
 
 export class OpenAiSummarizer implements AiProvider {
+  readonly managesAttempts = true as const;
   readonly name = "openai" as const;
   private transport: OpenAiJsonTransport;
 
@@ -166,6 +167,7 @@ export class OpenAiSummarizer implements AiProvider {
 
   async run(req: SummaryRequest | string): Promise<SummaryResult> {
     const request: SummaryRequest = typeof req === "string" ? { prompt: req, transcriptChars: req.length } : req;
+    request.beforeAttempt?.();
     const timeoutMs = this.opts.timeoutMs ?? adaptiveTimeoutMs(request.transcriptChars);
     const started = this.now().getTime();
     const result = await this.transport.request(request.prompt, "summary", SUMMARY_SCHEMA, decodeSummary, timeoutMs);
@@ -178,7 +180,8 @@ export class OpenAiSummarizer implements AiProvider {
     };
   }
 
-  async probe(): Promise<{ ok: true } | SummaryFailure> {
+  async probe(beforeAttempt?: () => void): Promise<{ ok: true } | SummaryFailure> {
+    beforeAttempt?.();
     const decode = (value: unknown) => (isRecord(value) && typeof value.ok === "boolean" ? value : null);
     const result = await this.transport.request(PROBE_PROMPT, "probe", PROBE_SCHEMA, decode, 60_000);
     return result.ok ? { ok: true } : result;

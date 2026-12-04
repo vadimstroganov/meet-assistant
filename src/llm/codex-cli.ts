@@ -15,6 +15,7 @@ import {
 import { classifyErrorText, classifyFailure, failureOf } from "./classify";
 import { defaultCliDeps, parseVersion, spawnFailure, type CliProviderDeps } from "./claude-cli";
 import { buildChildEnv } from "./env";
+import { runWithModelFallback } from "./models";
 import type { ChildResult } from "./process";
 
 export interface CodexCliOpts {
@@ -108,6 +109,7 @@ type Structured = { ok: true; value: unknown; model: string | null; usage: Summa
 let runSequence = 0;
 
 export class CodexCliProvider implements AiProvider {
+  readonly managesAttempts = true as const;
   readonly name = "codex" as const;
 
   constructor(readonly opts: CodexCliOpts, private readonly deps: CliProviderDeps = defaultCliDeps()) {}
@@ -228,20 +230,24 @@ export class CodexCliProvider implements AiProvider {
     if (!checked.ok) return checked.failure;
     const effort = req.effort ?? this.opts.effort;
     const timeoutMs = adaptiveTimeoutMs(req.transcriptChars, this.opts.timeoutMs);
-    let res = await this.call(req.prompt, SUMMARY_SCHEMA, this.opts.model, effort, timeoutMs, req.callId ?? null);
-    if (!res.ok && res.kind === "model_unavailable" && this.opts.model !== null) {
-      // The configured model is not on this plan or CLI version: once more with the CLI's default.
-      res = await this.call(req.prompt, SUMMARY_SCHEMA, null, effort, timeoutMs, req.callId ?? null);
-    }
-    if (!res.ok) return res;
-    const summary = decodeSummary(res.value);
-    if (summary === null) return summaryFailure("codex returned output that does not match the summary schema", "output_invalid");
-    return { ok: true, summary, model: res.model, usage: res.usage };
+    const ask = async (model: string | null): Promise<SummaryResult> => {
+      const res = await this.call(req.prompt, SUMMARY_SCHEMA, model, effort, timeoutMs, req.callId ?? null);
+      if (!res.ok) return res;
+      const summary = decodeSummary(res.value);
+      if (summary === null) return summaryFailure("codex returned output that does not match the summary schema", "output_invalid");
+      return { ok: true, summary, model: res.model, usage: res.usage };
+    };
+    return runWithModelFallback({
+      key: JSON.stringify([this.configKey, checked.version, checked.identity]), primary: this.opts.model,
+      fallback: this.opts.model === null ? undefined : null, beforeAttempt: req.beforeAttempt,
+      deferred: this.deps.deferredFallback, run: ask,
+    });
   }
 
-  async probe(): Promise<{ ok: true } | SummaryFailure> {
+  async probe(beforeAttempt?: () => void): Promise<{ ok: true } | SummaryFailure> {
     const checked = await this.check();
     if (!checked.ok) return checked.failure;
+    beforeAttempt?.();
     const res = await this.call(PROBE_PROMPT, PROBE_SCHEMA, this.opts.model, "low", PROBE_TIMEOUT_MS, null);
     return res.ok ? { ok: true } : res;
   }

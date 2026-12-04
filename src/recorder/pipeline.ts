@@ -28,7 +28,7 @@ import {
   ALIGN, alignChannels, captionTokens, claimedCaptions, contextLag, micTokens, NAMING, NARROW, nameByPhrases, nameSelfStream, remotePhrases,
   wordsOfText, type WordSeg,
 } from "./word-align";
-import { LANGUAGES, callLanguage, callTitle, speakerBlocks } from "../../extension/src/shared";
+import { LANGUAGES, callLanguage, callTitle, rejoinLabel, speakerBlocks } from "../../extension/src/shared";
 import { decodeToPcm } from "./audio-codec";
 import { oneLine, speakerLabel } from "../core/chat";
 import { PRESENTATION_SPEAKER, isPlaceholderSpeaker, isPresentationSpeaker, placeholderSpeaker } from "../core/speakers";
@@ -1273,12 +1273,19 @@ export function validate(t: Transcript): void {
  * The transcript as markdown. `late`: the stretches whose audio reached the service only after it was made (calls.ts
  * lateAudio, seconds from the call's start), which it lacks like its gaps: the export adds them, the file never has any.
  */
-export function toMarkdown(t: Transcript, late: readonly { startTime: number; endTime: number }[] = []): string {
+export function toMarkdown(t: Transcript, late: readonly { startTime: number; endTime: number }[] = [],
+  breaks: readonly { at: number; gap: number }[] = []): string {
   const mmss = (s: number) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
   const lines = [`# ${t.title}`, "", `- Date: ${t.meetingDate}`, `- Participants: ${t.participants.map((p) => p.name).join(", ")}`];
   if (t.gaps.length > 0) lines.push(`- Gaps: ${t.gaps.map((g) => `${mmss(g.startTime)}–${mmss(g.endTime)} (${g.reason})`).join(", ")}`);
   if (late.length > 0) lines.push(`- Arrived after the transcript was made, not in it: ${late.map((g) => `${mmss(g.startTime)}–${mmss(g.endTime)}`).join(", ")}`);
   lines.push("");
-  for (const b of speakerBlocks(t.turns)) lines.push(`[${mmss(b.startTime)}] ${speakerLabel(b.speakerName, b.kind)}: ${oneLine(b.turns.map((x) => x.text).join(" "))}`);
+  let next = 0;
+  const addBreak = (marker: (typeof breaks)[number]) => lines.push(`[${mmss(marker.at)}] ${rejoinLabel(marker.gap)}`);
+  for (const b of speakerBlocks(t.turns, breaks)) {
+    while (next < breaks.length && breaks[next]!.at <= b.startTime) addBreak(breaks[next++]!);
+    lines.push(`[${mmss(b.startTime)}] ${speakerLabel(b.speakerName, b.kind)}: ${oneLine(b.turns.map((x) => x.text).join(" "))}`);
+  }
+  while (next < breaks.length) addBreak(breaks[next++]!);
   return `${lines.join("\n")}\n`;
 }

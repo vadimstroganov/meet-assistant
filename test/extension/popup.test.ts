@@ -388,3 +388,21 @@ test("an update the service refuses after all (it lost its service manager since
     updateReply = { state: "started", step: "checking" };
   }
 });
+
+test("Recent shows one linked row with the total recording count for a meeting with rejoins", async () => {
+  const before = { service, activeUrl, recentCalls };
+  const startedAt = Date.now() - 3 * minute;
+  service = { state: "ok", build: "test", status: okStatus };
+  activeUrl = "https://example.test/";
+  recentCalls = [{
+    id: "group-first", part: 1, title: "Design review", code: "abc-defg-hij", startedAt, endedAt: startedAt + 2 * minute,
+    status: "ready", durationMs: minute, participants: [], turns: 2, parts: ["group-first", "group-later"],
+  }];
+  try {
+    const row = await until(() => [...doc.querySelectorAll<HTMLButtonElement>("#recent .row")].find(r => r.textContent?.includes("Design review")));
+    expect(doc.querySelectorAll("#recent .row")).toHaveLength(1);
+    expect(row.querySelector(".row-sub")?.textContent).toContain("1 min · 2 recordings");
+    row.click();
+    expect(opened.at(-1)).toBe("/meetings.html#group-first");
+  } finally { ({ service, activeUrl, recentCalls } = before); }
+});

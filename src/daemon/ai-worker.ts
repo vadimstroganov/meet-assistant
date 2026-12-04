@@ -20,7 +20,7 @@ import type { Database } from "bun:sqlite";
 import type { ServiceStatusExtras } from "../../extension/src/shared";
 import { summaryPromptFile, type Config } from "../config";
 import { renderPromptTemplate } from "../core/prompt";
-import { countBacklog, getPendingCalls } from "../core/queries";
+import { countBacklog, getCall, getPendingCalls } from "../core/queries";
 import { embedKeyFingerprint, identityEnvOverrides, makeEmbedder, searchIndexOff, type Embedder } from "../embed";
 import {
   applyIndexReport, embedGate, embedStatusFile, loadEmbedBreaker, resumeEmbedBreaker, saveEmbedBreaker, searchStatus,
@@ -29,13 +29,14 @@ import {
 import { indexCalls } from "../indexer";
 import { killActiveChildren, reapStaleChild } from "../llm/process";
 import { defaultProviderDeps, resolveProvider, type ProviderDeps, type Resolution } from "../llm/select";
-import { backlogCutoff, summarize } from "../summarize";
+import { backlogCutoff, recordingSummaryJob, summarizeJobs, SummaryBudgetExhausted } from "../summarize";
 import { acquireAiLock, fsLockDeps, type AiLockHandle, type AiLockResult } from "../summarize/ai-lock";
 import {
   aiStatus, checkFingerprint, failure, gate, hasEvidence, llmStatusFile, loadAiBreaker, noteRun, observe, resume,
   runsInLastHour, saveAiBreaker, success, type AiBreakerState,
 } from "../summarize/breaker";
 import { ROUTES } from "../recorder/wire-contract";
+import { groupPersistenceRetries, meetingSummaryJobs } from "./group-summaries";
 import type { DaemonContext, DaemonHooks } from "./main";
 
 export const PASS_INTERVAL_MS = 5 * 60_000;
@@ -80,6 +81,8 @@ export interface AiWorker {
   busy(): boolean;
   /** The `ai` part of /v2/status. */
   status(): Partial<ServiceStatusExtras>;
+  groupNotesOffReason(): string | null;
+  checkGroupNotesOff(): Promise<string | null>;
   /** The `search` part of /v2/status. */
   searchStatus(): { search: SearchStatus };
   /** POST /v2/ai/resume: breakers reset, the provider checked again (up to resumeCheckMs), a pass soon. */
@@ -106,8 +109,10 @@ function defaultDeps(ctx: DaemonContext): AiWorkerDeps {
 
 export function createAiWorker(ctx: DaemonContext, over: Partial<AiWorkerDeps> = {}): AiWorker {
   const deps: AiWorkerDeps = { ...defaultDeps(ctx), ...over };
+  deps.providerDeps = { ...deps.providerDeps, deferredFallback: {} };
   const llmFile = llmStatusFile(ctx.paths.stateDir);
   const embedFile = embedStatusFile(ctx.paths.stateDir);
+  const groupRetries = groupPersistenceRetries(ctx);
   let running: Promise<PassReport> | null = null;
   let again = false;
   let stopping = false;
@@ -115,6 +120,7 @@ export function createAiWorker(ctx: DaemonContext, over: Partial<AiWorkerDeps> =
   let interval: ReturnType<typeof setInterval> | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let backlog = 0;
+  let autoOffReason: string | null | undefined;
   // Aborted by stop(): cancels the indexer's requests in flight and ends its run between calls.
   const stopSignal = new AbortController();
   // startStore may replace ctx.store after a retry: listen on whichever handle is current.
@@ -153,13 +159,21 @@ export function createAiWorker(ctx: DaemonContext, over: Partial<AiWorkerDeps> =
   async function summariesPhase(db: Database, cfg: Config, lock: AiLockHandle): Promise<NonNullable<PassReport["summaries"]>> {
     const now = deps.now();
     const cutoff = backlogCutoff(now);
-    if (getPendingCalls(db, { now, since: cutoff, limit: 1 }).length === 0) {
+    const groups = meetingSummaryJobs(ctx, db, deps.now, groupRetries);
+    const jobs = [...groups.jobs];
+    for (const id of getPendingCalls(db, { now, since: cutoff, limit: -1 })) {
+      const row = getCall(db, id);
+      jobs.push({ ...recordingSummaryJob(db, id), startedAt: groups.recordingTime(id, row?.meeting_date ?? row?.synced_at ?? null),
+        retryingAfterWrite: false });
+    }
+    if (jobs.length === 0) {
       // Nothing to write: no `--version`, no `auth status`, no keychain read every 5 minutes.
       backlog = countBacklog(db, cutoff, now);
       return { ok: 0, failed: 0, stubbed: 0, total: 0 };
     }
     let st = loadAiBreaker(llmFile);
     const resolution = await deps.resolve(cfg, deps.providerDeps);
+    if (cfg.llmProvider === "auto") autoOffReason = resolution.kind === "off" ? resolution.reason : null;
     if (resolution.kind !== "ok") {
       st = { ...st, provider: resolution.provider, identity: null, off: resolution.kind === "off" ? resolution.reason : null, check: resolution.kind === "error" ? { kind: "cli_error", message: resolution.reason } : null };
       save(st);
@@ -181,8 +195,21 @@ export function createAiWorker(ctx: DaemonContext, over: Partial<AiWorkerDeps> =
       save(st);
       return { skipped: `paused: ${st.kind}` };
     }
+    const runsLeft = () => cfg.aiMaxSummariesPerHour - runsInLastHour(st, deps.now().getTime());
+    const reserve = () => {
+      if (runsLeft() <= 0) throw new SummaryBudgetExhausted();
+      st = noteRun(st, deps.now().getTime());
+      save(st);
+    };
     if (g === "probe") {
-      const probe = await provider.probe();
+      let probe: Awaited<ReturnType<typeof provider.probe>>;
+      try {
+        if (!provider.managesAttempts) reserve();
+        probe = await provider.probe(reserve);
+      } catch (error) {
+        if (error instanceof SummaryBudgetExhausted) return { skipped: "budget" };
+        throw error;
+      }
       if (stopping) return { skipped: "stopping" }; // a probe killed by the daemon's stop says nothing about the provider
       if (!probe.ok) {
         st = failure(st, probe, deps.now().getTime());
@@ -193,15 +220,16 @@ export function createAiWorker(ctx: DaemonContext, over: Partial<AiWorkerDeps> =
       log(`${provider.name} works again`);
     }
     save(st);
-    const report = await summarize(db, { since: cutoff }, {
+    jobs.sort((a, b) => Number(a.retryingAfterWrite) - Number(b.retryingAfterWrite) || b.startedAt - a.startedAt);
+    const report = await summarizeJobs(jobs, {
       summarizer: provider,
       now: deps.now,
       loadPrompt: () => deps.loadPrompt(cfg),
       outputLanguage: cfg.outputLanguage,
       timeZone: deps.timeZone,
       evidence: () => hasEvidence(st),
-      runsLeft: () => cfg.aiMaxSummariesPerHour - runsInLastHour(st, deps.now().getTime()),
-      onRun: () => { st = noteRun(st, deps.now().getTime()); save(st); },
+      runsLeft,
+      onRun: reserve,
       onSuccess: () => { st = success(st, deps.now().getTime()); save(st); },
       onStop: (f) => {
         if (stopping) return; // a run killed by the daemon's own stop says nothing about the provider
@@ -312,12 +340,29 @@ export function createAiWorker(ctx: DaemonContext, over: Partial<AiWorkerDeps> =
   function status(): Partial<ServiceStatusExtras> {
     const st = loadAiBreaker(llmFile);
     const cfg = ctx.config();
-    if (st.provider === null) {
-      return cfg.llmProvider === "none"
-        ? { ai: { provider: "none", state: "off", message: "AI notes are off (llm_provider is none)" } }
-        : { ai: { provider: cfg.llmProvider, state: "ok" } };
+    const off = groupNotesOffReason();
+    if (off !== null) return { ai: { provider: cfg.llmProvider, state: "off", message: off } };
+    if (st.provider === null || st.off !== null) {
+      return { ai: { provider: cfg.llmProvider, state: "ok" } };
     }
     return { ai: aiStatus(st, deps.now().getTime(), { backlog }) };
+  }
+
+  function groupNotesOffReason(): string | null {
+    const cfg = ctx.config();
+    if (cfg.llmProvider === "none") return "AI notes are off (llm_provider is none)";
+    if (cfg.llmProvider !== "auto") return null;
+    if (autoOffReason !== undefined) return autoOffReason;
+    const state = loadAiBreaker(llmFile);
+    return state.provider === "auto" ? state.off : null;
+  }
+
+  async function checkGroupNotesOff(): Promise<string | null> {
+    const cfg = ctx.config();
+    if (cfg.llmProvider !== "auto") return groupNotesOffReason();
+    const resolution = await deps.resolve(cfg, deps.providerDeps);
+    autoOffReason = resolution.kind === "off" ? resolution.reason : null;
+    return autoOffReason;
   }
 
   function searchStatusPart(): { search: SearchStatus } {
@@ -362,6 +407,8 @@ export function createAiWorker(ctx: DaemonContext, over: Partial<AiWorkerDeps> =
     runPass,
     busy: () => running !== null,
     status,
+    groupNotesOffReason,
+    checkGroupNotesOff,
     searchStatus: searchStatusPart,
     async resume() {
       save(resume(loadAiBreaker(llmFile)));
@@ -399,6 +446,9 @@ export function aiWorkerBusy(): boolean {
 export async function launchAiWorker(ctx: DaemonContext, over: Partial<AiWorkerDeps> = {}): Promise<AiWorker> {
   const worker = createAiWorker(ctx, over);
   current = worker;
+  ctx.wakeGroupNotes = () => worker.wake();
+  ctx.groupNotesOffReason = () => worker.groupNotesOffReason();
+  ctx.checkGroupNotesOff = () => worker.checkGroupNotesOff();
   ctx.addStatus(() => {
     const parts: Partial<ServiceStatusExtras> = { ...worker.status() };
     try {

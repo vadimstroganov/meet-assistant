@@ -1,8 +1,8 @@
 // Real-browser check of the extension pages against a private service: the popup and the meetings view talk to the
 // worker, the worker to the service, and what the service lists is what is on disk.
 //
-// Seeds a data directory with calls in every state (ready, processing, failed, empty, and a page that never joined a
-// call), builds a private copy of the extension and runs `meet-assistant daemon` on it, loads the extension into
+// Seeds a data directory with a grouped rejoin, calls in several states and a page that never joined a
+// call, builds a private copy of the extension and runs `meet-assistant daemon` on it, loads the extension into
 // headless, muted Chrome for Testing and drives chrome-extension:// pages over the DevTools protocol. The service
 // reports its disk as low (a test threshold), so the popup warns and the worker notifies once. At the end the service
 // stops under a paused call. Screenshots land in the work directory. Everything lives in a temporary directory, on
@@ -29,7 +29,7 @@ const root = join(import.meta.dir, "..", "..");
 
 const work = mkdtempSync(join(tmpdir(), "meet-assistant-ui-e2e-"));
 const env = {
-  ...process.env,
+  ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("MEET_ASSISTANT_"))),
   MEET_ASSISTANT_PORT: String(SERVICE_PORT),
   MEET_ASSISTANT_HOME: join(work, "data"),
   MEET_ASSISTANT_CONFIG_DIR: join(work, "config"),
@@ -41,6 +41,7 @@ const env = {
   MEET_ASSISTANT_LLM_PROVIDER: "none",
   MEET_ASSISTANT_EMBED_PROVIDER: "none",
   MEET_ASSISTANT_AUTO_UPDATE: "false",
+  MEET_ASSISTANT_MERGE_GAP_MINUTES: "20",
   HTTPS_PROXY: "http://127.0.0.1:9",
   HTTP_PROXY: "http://127.0.0.1:9",
   NO_PROXY: "127.0.0.1,localhost",
@@ -58,10 +59,15 @@ function seed(page: string, events: string[], files: Record<string, unknown> = {
   for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), typeof content === "string" ? content : `${JSON.stringify(content, null, 2)}\n`);
 }
 const joined = (page: string, t: number, code: string) => ev(page, t, "call.joined", { type: "call.joined", t, code, title: code, selfName: "Иван" });
+const firstId = "mu0ready-aaaaaa";
+const rejoinId = "mu0ready-rejoin";
+const firstStart = now - 4 * 60_000;
+const rejoinStart = now - 2 * 60_000;
+const ended = (page: string, t: number) => ev(page, t, "call.ended", { reason: "control_gone" });
 
 const transcript = {
   schema: "google-meet-catcher/transcript@1", id: "google-meet-catcher:mu0ready-aaaaaa", title: "Созвон с Олегом",
-  meetingDate: new Date(now - 3 * 3600_000).toISOString(), duration: 42, meetingLink: "https://meet.google.com/abc-defg-hij",
+  meetingDate: new Date(firstStart).toISOString(), duration: 1, meetingLink: "https://meet.google.com/abc-defg-hij",
   participants: [{ name: "Иван", email: null }, { name: "Олег Смирнов", email: null }],
   speakers: [{ id: 0, name: "Иван" }, { id: 1, name: "Олег Смирнов" }],
   turns: [
@@ -70,9 +76,18 @@ const transcript = {
   ],
   gaps: [],
 };
-seed("mu0ready-aaaaaa", [joined("mu0ready-aaaaaa", now - 3 * 3600_000, "abc-defg-hij"), ev("mu0ready-aaaaaa", now - 2 * 3600_000, "call.ended", { reason: "control_gone" })], {
+seed(firstId, [joined(firstId, firstStart, "abc-defg-hij"), ended(firstId, firstStart + 60_000)], {
   "transcript.json": transcript, "transcript.md": "# Созвон с Олегом\n",
   "done.json": { status: "published", part: 1, turns: 2, sttGaps: 0, published: null, ms: 1000 },
+});
+seed(rejoinId, [joined(rejoinId, rejoinStart, "abc-defg-hij"), ended(rejoinId, rejoinStart + 60_000)], {
+  "transcript.json": {
+    ...transcript, id: `google-meet-catcher:${rejoinId}`, title: "Повторный вход",
+    meetingDate: new Date(rejoinStart).toISOString(),
+    turns: [{ ...transcript.turns[1]!, index: 0, text: "Продолжим обсуждение отчёта." }],
+  },
+  "transcript.md": "# Повторный вход\n",
+  "done.json": { status: "published", part: 1, turns: 1, sttGaps: 0, published: null, ms: 1000 },
 });
 seed("mu0procs-bbbbbb", [joined("mu0procs-bbbbbb", now - 5 * 60_000, "prc-sess-ing"), ev("mu0procs-bbbbbb", now - 2000, "call.ended", { reason: "control_gone" })]);
 seed("mu0faild-cccccc", [joined("mu0faild-cccccc", now - 26 * 3600_000, "fai-ledd-ccc")], { "done.json": { status: "failed", error: "Error: boom", attempts: 7 } });
@@ -82,11 +97,11 @@ seed("mu0lobby-dddddd", [ev("mu0lobby-dddddd", now - 60_000, "page.loaded", { ur
 // ---- run -----------------------------------------------------------------------------------------------------------
 
 execFileSync("bun", ["run", join(root, "scripts", "build-extension.ts")], { env, stdio: "ignore" });
-const service = spawn("bun", ["run", join(root, "src", "cli", "main.ts"), "daemon"], { env, stdio: "ignore" });
 const meetPage = Bun.serve({
   hostname: "127.0.0.1", port: PAGE_PORT, tls: certificate(work),
   fetch: () => new Response("<!doctype html><title>Meet</title><p>not a real meeting", { headers: { "content-type": "text/html" } }),
 });
+const service = spawn("bun", ["run", join(root, "src", "cli", "main.ts"), "daemon"], { env, stdio: "ignore" });
 await Bun.sleep(800);
 const chrome = spawn(CHROME, [
   `--user-data-dir=${join(work, "profile")}`, "--headless=new", "--mute-audio",
@@ -120,14 +135,43 @@ try {
   expect(listed.some((l) => l.endsWith("| Processing")), "a call that just ended is processing");
   expect(listed.some((l) => l.endsWith("| Failed")), "a failed call is shown as failed");
   expect(listed.some((l) => l.endsWith("| No speech")), "a call without speech is shown as such");
-  await meetings.eval(`location.hash = "mu0ready-aaaaaa"`);
-  await Bun.sleep(1500);
+  await meetings.eval(`location.hash = ${JSON.stringify(firstId)}`);
+  const waitForMeeting = async (check: string): Promise<boolean> => {
+    for (let i = 0; i < 50; i++, await Bun.sleep(100)) if ((await meetings.eval(check)) === true) return true;
+    return false;
+  };
+  expect(await waitForMeeting(`document.querySelector(".rejoin-row")?.textContent.includes("Rejoined after 1 min") === true`),
+    "the grouped transcript marks the rejoin and its one-minute break");
   const turns = await meetings.eval(`document.querySelectorAll(".turn").length`);
-  expect(turns === 2, `the transcript shows its two turns (got ${String(turns)})`);
-  await meetings.shot(join(work, "meetings.png"));
+  expect(turns === 3, `the grouped transcript shows all three turns (got ${String(turns)})`);
+  await meetings.shot(join(work, "meetings-grouped.png"));
+  const groupedMarkdown = await meetings.eval(`chrome.runtime.sendMessage({ ui: "markdown", id: ${JSON.stringify(rejoinId)} }).then(reply => reply.data)`);
+  expect(typeof groupedMarkdown === "string" && groupedMarkdown.includes("Rejoined after 1 min"), "a member's Markdown export includes the rejoin");
+  await meetings.eval(`document.querySelector(".rejoin-row button").click()`);
+  expect(await waitForMeeting(`location.hash === "#${rejoinId}" && document.querySelectorAll(".item").length === 5 && !!document.querySelector(".turn")`),
+    "Split here lists a separate meeting and opens its transcript");
+  await meetings.eval(`document.querySelector('.head [aria-label="More actions"]').click()`);
+  expect(await waitForMeeting(`document.activeElement?.textContent === "Merge with previous meeting"`),
+    "the split meeting offers Merge with previous meeting");
+  await meetings.eval(`Promise.all(document.querySelector(".head").getAnimations().map(animation => animation.finished))`);
+  await meetings.shot(join(work, "meetings-merge-menu.png"));
+  await meetings.eval(`document.activeElement.click()`);
+  expect(await waitForMeeting(`location.hash === "#${firstId}" && document.querySelectorAll(".item").length === 4 && !!document.querySelector(".rejoin-row")`),
+    "merging opens the grouped transcript and restores one list entry");
 
-  // rename after publishing: the call's own transcript.json takes the new title
-  const renamed = (await meetings.eval(`chrome.runtime.sendMessage({ ui: "rename", id: "mu0ready-aaaaaa", title: "Планёрка продаж" })`)) as { ok: boolean; data?: { title: string } };
+  await meetings.eval(`document.querySelector('.head [aria-label="More actions"]').click();
+    [...document.querySelectorAll('.head [role="menuitem"]')].find(item => item.textContent === "Delete meeting").click();`);
+  expect(await waitForMeeting(`document.querySelector("dialog.confirm")?.textContent.includes("All 2 recordings") === true`),
+    "deletion confirms both recordings");
+  await meetings.shot(join(work, "meetings-delete-group.png"));
+  await meetings.eval(`document.querySelector("dialog.confirm .btn-outline").click()`);
+
+  // Rename after publishing: the first recording's transcript supplies the group's title.
+  const renamed = (await meetings.eval(`(async () => {
+    const id = ${JSON.stringify(firstId)};
+    const { data: { summary } } = await chrome.runtime.sendMessage({ ui: "call", id });
+    return chrome.runtime.sendMessage({ ui: "rename", id, title: "Планёрка продаж", guard: summary.guard });
+  })()`)) as { ok: boolean; data?: { title: string } };
   const stored = JSON.parse(readFileSync(join(calls, "mu0ready-aaaaaa", "transcript.json"), "utf8")) as { title: string };
   expect(renamed?.ok === true && renamed.data?.title === "Планёрка продаж" && stored.title === "Планёрка продаж", "renaming a published call rewrites its transcript");
   const bad = (await meetings.eval(`chrome.runtime.sendMessage({ ui: "call", id: "../../etc" })`)) as { ok: boolean; error?: string };
@@ -143,6 +187,7 @@ try {
   expect(/^[\d,.]+ GB of disk space left\. Free up space so calls are recorded in full\.$/u.test(String(disk)), `popup warns that the disk is low (${JSON.stringify(disk)})`);
   const rows = await popup.eval(`document.querySelectorAll(".row").length`);
   expect(rows === 2, `popup lists the two most recent calls next to the warning (got ${String(rows)})`);
+  expect(await popup.eval(`document.querySelector(".row-sub")?.textContent.includes("2 recordings")`) === true, "Recent lists the rejoin group once");
   const height = await popup.eval(`document.body.scrollHeight`);
   expect(typeof height === "number" && height <= 600, `the popup fits Chrome's 600 px (got ${String(height)})`);
   await popup.shot(join(work, "popup.png"));

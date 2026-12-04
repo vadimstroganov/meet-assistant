@@ -63,7 +63,7 @@ export interface NotesPoll {
 export function notesRefreshDue(p: NotesPoll, now: number): boolean {
   const age = now - p.fetchedAt;
   if (p.notesState === "pending" || p.notesState === "updating") return age >= NOTES_POLL_MS;
-  if (p.notesState === "failed") return age >= FAILED_POLL_MS;
+  if (p.notesState === "failed" || p.notesState === "unwritten") return age >= FAILED_POLL_MS;
   if (p.notesState !== undefined || p.call.status !== "ready") return false;
   // The service reports its store or its AI, and AI notes are not off: a new call gets notes once it is stored.
   const s = p.service;
@@ -201,12 +201,24 @@ function actionItems(items: CallNotes["action_items"], now: number, lang: string
  * `checkNow` makes the control that asks the service to check a paused provider again now.
  */
 export function notesView(
-  state: NotesState | undefined, notes: CallNotes | null | undefined, opts: { ai?: AiStatus; dbId?: string; now?: number; checkNow?: () => Node } = {},
+  state: NotesState | undefined, notes: CallNotes | null | undefined, opts: {
+    ai?: AiStatus; dbId?: string; error?: string; now?: number; checkNow?: () => Node; requestGroupNotes?: (label: string) => Node;
+  } = {},
 ): HTMLElement | null {
   const now = opts.now ?? Date.now();
   const shown = shownNotes(state, notes);
-  if (state === "off") return quiet("sleeping", "AI notes are off", ["Run ", command(STATUS_COMMAND), " to see how to turn them on."], "is-off");
+  if (state === "off" || (state !== "ready" && opts.ai?.state === "off" && opts.requestGroupNotes)) {
+    const message = opts.ai?.state === "off" && opts.ai.message;
+    return quiet("sleeping", "AI notes are off", message ? [sentence(message)] :
+      ["Run ", command(STATUS_COMMAND), " to see how to turn them on."], "is-off");
+  }
+  if (state === "unwritten" && opts.requestGroupNotes) {
+    return h("section", { class: "notes-state", "aria-label": "Notes" },
+      h("div", {}, h("h2", {}, "Whole-meeting notes haven't been written"), opts.requestGroupNotes("Write notes")));
+  }
   if (state === "failed") {
+    if (opts.requestGroupNotes) return quiet("unplugged", "Couldn't write notes for this meeting",
+      [opts.error ? sentence(opts.error) : "The transcript is below."], "is-failed", opts.requestGroupNotes("Try again"));
     return quiet("unplugged", "Couldn't write notes for this call",
       opts.dbId ? ["The transcript is below. To try again, run ", command(`meet-assistant summarize ${opts.dbId}`), "."] : ["The transcript is below. Run ", command(STATUS_COMMAND), " to see why."],
       "is-failed");

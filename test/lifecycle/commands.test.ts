@@ -385,7 +385,7 @@ test("version reports the installed release, its commit, the runtime link and th
   const report = JSON.parse(result.out);
   expect(report).toMatchObject({
     version: "0.9.1", channel: "stable", data_root: b.paths.dataRoot, runtime_bun: b.fakeBun,
-    schema: { code: 10, database: 10 }, installed: { version: "0.9.1", previous: null, service: "none" },
+    schema: { code: 12, database: 12 }, installed: { version: "0.9.1", previous: null, service: "none" },
   });
   expect(existsSync(join(b.paths.versionsDir, "0.9.1", "source.json"))).toBe(true);
 });

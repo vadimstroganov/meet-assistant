@@ -1,18 +1,24 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { callId, callMarkdown, callSummary, listCalls, notesMarkdown, readCall, type HiddenLookup, type NotesInfo, type Runtime } from "../../src/recorder/calls";
+import { callId, callMarkdown, callSummary, groupNotesFor, listCalls, notesMarkdown, readCall,
+  type HiddenLookup, type NotesInfo, type Runtime } from "../../src/recorder/calls";
+import { GROUP_NOTES_FILE, storedGroupNotes, writeGroupNotes } from "../../src/recorder/group-notes";
 import { setTitle } from "../../src/recorder/transcript-file";
 import { latestCallLanguage, latestCallTitle, partEvents, toMarkdown, type Transcript } from "../../src/recorder/pipeline";
 import { createApp } from "../../src/recorder/app";
+import { setGroupBoundary } from "../../src/recorder/meeting-action";
+import { membershipGuard } from "../../src/recorder/meeting-groups";
+import { removeCall } from "../../src/recorder/remove";
 import { Ingest } from "../../src/recorder/ingest";
 import { callTitle } from "../../extension/src/shared";
 
 const root = mkdtempSync(join(tmpdir(), "gmc2-calls-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-const rt = (over: Partial<Runtime> = {}): Runtime => ({ current: null, queued: [], selfName: "Vadim Test", now: 100_000, ...over });
+const rt = (over: Partial<Runtime> = {}): Runtime => ({ current: null, queued: [], selfName: "Vadim Test", now: 100_000, mergeGapMinutes: 0, ...over });
 const ev = (t: number, name: string, data: Record<string, unknown> = {}) => ({ type: "event", page: "p", t, name, data, received: t + 5 });
 const joined = (t: number, extra: Record<string, unknown> = {}) =>
   ev(t, "call.joined", { type: "call.joined", t, code: "abc-defg-hij", title: "Weekly sync", selfName: "Vadim Test", ...extra });
@@ -37,6 +43,56 @@ function transcript(title: string, turns = 2): Transcript {
     gaps: [],
   };
 }
+
+test("rejoins group before the list limit, preserve empty visits and share one wall-clock transcript", () => {
+  const calls = join(root, "grouped");
+  const start = 1_000_000;
+  const published = (id: string, at: number) => {
+    const t = { ...transcript(id), meetingDate: new Date(at).toISOString() };
+    makeCall(calls, id, { "events.jsonl": [joined(at), ev(at + 60_000, "call.ended")],
+      "done.json": { status: "published" }, "transcript.json": t, "transcript.md": toMarkdown(t) });
+  };
+  published("first", start);
+  makeCall(calls, "empty-visit", { "events.jsonl": [joined(start + 300_000), ev(start + 310_000, "call.ended")],
+    "done.json": { status: "empty" } });
+  published("inclusive", start + 1_260_000);
+  published("separate", start + 2_520_001);
+
+  const runtime = rt({ mergeGapMinutes: 20 });
+  expect(listCalls(calls, 2, runtime).map(s => s.id)).toEqual(["separate", "first"]);
+  const detail = readCall(calls, "inclusive", runtime)!;
+  expect(detail.summary).toMatchObject({ id: "first", title: "first", parts: ["first", "empty-visit", "inclusive"],
+    turns: 4, durationMs: 130_000 });
+  expect(detail.breaks).toEqual([{ at: 300, gap: 240 }, { at: 1260, gap: 950 }]);
+  expect(detail.transcript?.turns.map(t => t.startTime)).toEqual([0, 1, 1260, 1261]);
+  expect(callMarkdown(calls, "inclusive", runtime)).toContain("[05:00] Rejoined");
+  expect(listCalls(calls, 10, rt()).map(s => s.id)).toEqual(["separate", "inclusive", "empty-visit", "first"]);
+});
+
+test("an empty visit does not advance the automatic rejoin window", () => {
+  const calls = join(root, "empty-window");
+  for (const [id, at, status] of [["first", 1_000, "published"], ["empty-visit", 1_200_000, "empty"],
+    ["later", 1_300_000, "published"]] as const) {
+    makeCall(calls, id, { "events.jsonl": [joined(at), ev(at + 10_000, "call.ended")],
+      "done.json": { status }, ...(status === "published" && { "transcript.json": transcript(id) }) });
+  }
+  const list = listCalls(calls, 10, rt({ mergeGapMinutes: 20 }));
+  expect(list.map(s => s.id)).toEqual(["later", "first"]);
+  expect(list[1]?.parts).toEqual(["first", "empty-visit"]);
+});
+
+test("hidden recordings and unknown archive visibility cannot enter a group's transcript", () => {
+  const calls = join(root, "group-visibility");
+  for (const [id, at] of [["first", 10_000], ["second", 50_000], ["third", 90_000]] as const) {
+    makeCall(calls, id, { "events.jsonl": [joined(at), ev(at + 30_000, "call.ended")],
+      "done.json": { status: "published" }, "transcript.json": transcript(id), "db.json": { id: `meet:${id}` } });
+  }
+  const runtime = rt({ mergeGapMinutes: 20 });
+  const hidden = () => new Map([["meet:second", { reason: "test", duplicateOf: null }]]);
+  expect(listCalls(calls, 10, runtime, hidden)[0]?.parts).toEqual(["first", "third"]);
+  expect(readCall(calls, "second", runtime, undefined, hidden)?.hidden?.reason).toBe("test");
+  expect(listCalls(calls, 10, runtime, () => null).map(s => s.id)).toEqual(["third", "second", "first"]);
+});
 
 test("call ids: a page or an earlier part, nothing that could leave the calls directory", () => {
   for (const ok of ["mfk2x9a-4hq1ze", "abc-123~2", "a~9999", "x".repeat(80)]) expect(callId(ok)).toBe(ok);
@@ -135,7 +191,7 @@ test("title rule without a transcript: Meet's title from the join, else the code
   expect(callSummary(calls, "code", rt())!.title).toBe("abc-defg-hij");
 });
 
-test("an earlier part with a transcript but no join event starts at its first audio", () => {
+test("an earlier part with a transcript but no join event uses the published clock", () => {
   const calls = join(root, "parts");
   const t = transcript("Weekly sync (part 2)", 1);
   makeCall(calls, "page~1", {
@@ -144,7 +200,7 @@ test("an earlier part with a transcript but no join event starts at its first au
     "self-1.jsonl": [{ t0: 4000, samples: 32000, sampleRate: 16000 }, { t0: 6000, samples: 16000, sampleRate: 16000 }],
     "source-2.jsonl": [{ t0: 3000, samples: 32000, sampleRate: 16000 }],
   });
-  expect(callSummary(calls, "page~1", rt())).toMatchObject({ id: "page~1", part: 2, startedAt: 3000, endedAt: 7000, code: "abc-defg-hij", durationMs: 60_000, status: "ready", turns: 1 });
+  expect(callSummary(calls, "page~1", rt())).toMatchObject({ id: "page~1", part: 2, startedAt: 8000, endedAt: 7000, code: "abc-defg-hij", durationMs: 60_000, status: "ready", turns: 1 });
 });
 
 test("an earlier part in which nobody spoke is not listed: the meeting went on in the next one, under its number", () => {
@@ -368,4 +424,330 @@ test("a call the database hides is left out of the list, and its detail says so;
   // A db.json written later (the outbox ingested the call) is seen: the cached reading follows it.
   writeFileSync(join(calls, "live", "db.json"), JSON.stringify({ id: "meet:dupe" }));
   expect(listCalls(calls, 50, rt(), hidden).map((c) => c.id)).toEqual(["kept"]);
+});
+
+test.each(["persisted ID", "legacy events", "legacy start", "legacy transcript"])("a replacement member with matching stat keys invalidates the guard (%s)", async (kind) => {
+  const calls = join(root, `stable-guard-${kind}`);
+  const runtime = () => rt({ mergeGapMinutes: 20 });
+  const put = (id: string, start: number, replacement = false) => makeCall(calls, id, kind === "legacy transcript" ? {
+    "done.json": { status: "published" },
+    "debug.json": { callStartMs: start, callEndMs: start + 10_000 },
+    "transcript.json": {
+      ...transcript("Meeting"), meetingDate: new Date(start).toISOString(),
+      turns: transcript("Meeting").turns.map(turn => ({ ...turn, text: replacement ? "new recording" : "old recording" })),
+    },
+  } : {
+    "events.jsonl": [ev(900_000, "page.loaded"),
+      { ...joined(start), received: start + (replacement && kind === "legacy events" ? 6 : 5) },
+      ev(start + 10_000, "call.ended")],
+    "done.json": { status: "failed" },
+    ...(kind === "persisted ID" && id === "later" && { "recording-id.json": {
+      id: replacement ? "adaef447-6416-40ce-a8bc-1638f72452a1" : "c8da05a5-bfef-4e8d-a5a2-f1055e73915f",
+    } }),
+  });
+  const start = 1_000_000;
+  put("first", start);
+  const later = put("later", start + 60_000);
+  const fixedTime = new Date("2026-01-01T00:00:00Z");
+  const fingerprints = () => [later, ...readdirSync(later).map(file => join(later, file))].map(path => {
+    utimesSync(path, fixedTime, fixedTime);
+    const { dev, ino, size, mtimeMs } = statSync(path);
+    return [dev, ino, size, mtimeMs];
+  });
+  const before = fingerprints();
+  const guard = readCall(calls, "first", runtime())!.summary.guard!;
+  const disk = { critical: () => false, status: () => null, markFull: () => {} };
+  const removals: string[] = [];
+  const app = createApp({
+    secret: "guard", callsDir: calls, port: () => 27556, build: null, config: () => ({ apiKey: null, selfName: "" }), disk,
+    ingest: new Ingest({ callsDir: calls, disk, log: () => {} }), finishing: runtime, runtime, log: () => {},
+    remove: (id) => { removals.push(id); return { ok: true, removed: [id] }; },
+  });
+  const remove = () => app(new Request(
+    `http://127.0.0.1:27556/v2/guarded/calls/first?count=${guard?.count}&digest=${guard?.digest}`,
+    { method: "DELETE", headers: { authorization: "Bearer guard" } },
+  ));
+  expect(guard?.count).toBe(2);
+  expect(guard?.digest).toMatch(/^[a-f0-9]{64}$/u);
+  // Rewrite the same-size files in place to force the same cache keys on every filesystem.
+  put("later", start + (kind === "legacy start" ? 61_000 : 60_000), true);
+  expect(fingerprints()).toEqual(before);
+  const replacement = readCall(calls, "first", runtime())!.summary.guard!;
+  expect(replacement.count).toBe(guard.count);
+  expect(replacement.digest).not.toBe(guard.digest);
+  const response = await remove();
+  expect([response.status, await response.text()]).toEqual([412, expect.stringContaining("changed")]);
+  if (kind !== "persisted ID") expect(readdirSync(later)).not.toContain("recording-id.json");
+  rmSync(join(calls, "first"), { recursive: true });
+  expect((await remove()).status).toBe(412);
+  expect(removals).toEqual([]);
+});
+
+test("rename refuses a symbolic link to a recording outside the archive", async () => {
+  const calls = join(root, "links");
+  const outside = makeCall(root, "external", { "events.jsonl": [joined(9000)], "done.json": { status: "failed" } });
+  mkdirSync(calls);
+  symlinkSync(outside, join(calls, "linked"));
+  const disk = { critical: () => false, status: () => null, markFull: () => {} };
+  const app = createApp({
+    secret: "guard", callsDir: calls, port: () => 27556, build: null, config: () => ({ apiKey: null, selfName: "" }), disk,
+    ingest: new Ingest({ callsDir: calls, disk, log: () => {} }), finishing: () => rt(), log: () => {},
+  });
+  const result = await app(new Request("http://127.0.0.1:27556/v2/calls/linked/title", {
+    method: "POST", headers: { authorization: "Bearer guard" }, body: JSON.stringify({ title: "Outside" }),
+  }));
+  expect(result.status).toBe(404);
+  expect(readdirSync(outside)).not.toContain("late-events.jsonl");
+});
+
+test("manual merge keeps the recordings after an empty head of the later meeting", () => {
+  const calls = join(root, "merge-empty-head");
+  for (const [id, at, status] of [["first", 1_000, "published"], ["empty-visit", 7_200_000, "empty"],
+    ["later", 7_500_000, "published"]] as const) {
+    makeCall(calls, id, { "events.jsonl": [joined(at), ev(at + 60_000, "call.ended")],
+      "done.json": { status }, ...(status === "published" && { "transcript.json": transcript(id) }) });
+  }
+  const runtime = rt({ mergeGapMinutes: 20 });
+  expect(listCalls(calls, 10, runtime)[0]?.parts).toEqual(["empty-visit", "later"]);
+  expect(setGroupBoundary(calls, "empty-visit", "merge", runtime, undefined, "first")).toMatchObject({ ok: true });
+  expect(listCalls(calls, 10, runtime).map(m => m.parts)).toEqual([["first", "empty-visit", "later"]]);
+  expect(listCalls(calls, 10, rt()).map(m => m.parts)).toEqual([["first", "empty-visit", "later"]]);
+});
+
+test("a lobby batch cannot move a published rejoin ahead of its transcript clock", () => {
+  const calls = join(root, "rejoin-clock");
+  makeCall(calls, "first", { "events.jsonl": [joined(8_000), ev(68_000, "call.ended")],
+    "done.json": { status: "published" }, "transcript.json": transcript("first") });
+  makeCall(calls, "second", { "events.jsonl": [ev(200_000, "call.ended")],
+    "done.json": { status: "published" }, "transcript.json": { ...transcript("second"), meetingDate: new Date(140_000).toISOString() },
+    "self-1.jsonl": [{ t0: 65_000, samples: 16000, sampleRate: 16000 }] });
+  const detail = readCall(calls, "second", rt({ mergeGapMinutes: 20 }));
+  expect(detail?.summary.parts).toEqual(["first", "second"]);
+  expect(detail?.transcript?.turns.map(t => t.startTime)).toEqual([0, 1, 132, 133]);
+});
+
+test("earlier empty visits stay out of standalone history", () => {
+  const calls = join(root, "empty-history");
+  makeCall(calls, "earlier~1", { "events.jsonl": [joined(10_000), ev(11_000, "call.ended")], "done.json": { status: "empty" } });
+  expect(listCalls(calls, 10, rt())).toEqual([]);
+  const runtime = rt({ mergeGapMinutes: 20 });
+  expect(listCalls(calls, 10, runtime)).toEqual([]);
+  expect(readCall(calls, "earlier~1", runtime)).toBeNull();
+  makeCall(calls, "later", { "events.jsonl": [joined(40_000), ev(41_000, "call.ended")], "done.json": { status: "failed" } });
+  expect(listCalls(calls, 10, runtime)[0]?.parts).toEqual(["earlier~1", "later"]);
+});
+
+test("legacy clients read individual recordings and grouped reads advertise membership", async () => {
+  const calls = join(root, "legacy-reads");
+  let gap = 20;
+  const runtime = () => rt({ mergeGapMinutes: gap });
+  const start = 1_000_000;
+  for (const [id, at] of [["first", start], ["later", start + 60_000], ["single", start + 3_600_000]] as const) {
+    const t = { ...transcript(id), meetingDate: new Date(at).toISOString() };
+    makeCall(calls, id, { "events.jsonl": [joined(at), ev(at + 10_000, "call.ended")],
+      "done.json": { status: "published" }, "transcript.json": t, "transcript.md": toMarkdown(t) });
+  }
+  const disk = { critical: () => false, status: () => null, markFull: () => {} };
+  const app = createApp({
+    secret: "legacy", callsDir: calls, port: () => 27556, build: null,
+    config: () => ({ apiKey: null, selfName: "", mergeGapMinutes: gap }), disk,
+    ingest: new Ingest({ callsDir: calls, disk, log: () => {} }), finishing: runtime, log: () => {},
+  });
+  const send = (path: string) => app(new Request(`http://127.0.0.1:27556${path}`, {
+    headers: { authorization: "Bearer legacy" },
+  }));
+  expect(await (await send("/v2/status")).json()).toMatchObject({ meetingGuards: 1, mergeGapMinutes: 20 });
+  const legacy = (await (await send("/v2/calls")).json()).calls;
+  expect(legacy.map((call: { id: string }) => call.id)).toEqual(["single", "later", "first"]);
+  expect(legacy.every((call: object) => !("guard" in call) && !("parts" in call))).toBe(true);
+  expect((await (await send("/v2/calls/later")).json()).summary.id).toBe("later");
+  const grouped = (await (await send("/v2/calls?groups=1")).json()).calls;
+  expect(grouped.map((call: { id: string }) => call.id)).toEqual(["single", "first"]);
+  expect(grouped.map((call: { guard: { count: number } }) => call.guard.count)).toEqual([1, 2]);
+  expect((await (await send("/v2/calls/later?groups=1")).json()).summary).toMatchObject({
+    id: "first", parts: ["first", "later"], guard: grouped[1].guard,
+  });
+  expect(await (await send("/v2/calls/later/markdown?groups=1")).text()).toContain("Rejoined after 50 sec");
+  expect(await (await send("/v2/calls/later/markdown")).text()).not.toContain("Rejoined");
+  gap = 0;
+  expect(await (await send("/v2/status")).json()).toMatchObject({ meetingGuards: 1, mergeGapMinutes: 0 });
+  expect((await (await send("/v2/calls?groups=1")).json()).calls).toHaveLength(3);
+});
+
+test("group routes guard membership, rename the first recording and persist repeatable boundaries", async () => {
+  const calls = join(root, "group-actions");
+  const start = 1_000_000;
+  for (const [id, at] of [["first", start], ["second", start + 120_000]] as const) {
+    const t = { ...transcript(id), meetingDate: new Date(at).toISOString() };
+    makeCall(calls, id, { "events.jsonl": [joined(at), ev(at + 60_000, "call.ended")],
+      "done.json": { status: "published" }, "transcript.json": t, "transcript.md": toMarkdown(t) });
+  }
+  const disk = { critical: () => false, status: () => null, markFull: () => {} };
+  let gap = 20;
+  const runtime = () => rt({ mergeGapMinutes: gap });
+  const removals: (readonly string[] | undefined)[] = [];
+  const app = createApp({
+    secret: "group-secret", callsDir: calls, port: () => 27556, build: null, config: () => ({ apiKey: null, selfName: "" }), disk,
+    ingest: new Ingest({ callsDir: calls, disk, log: () => {} }), finishing: () => runtime(), runtime, log: () => {},
+    remove: (id, _started, parts) => { removals.push(parts); return { ok: true, removed: [...(parts ?? [id])] }; },
+  });
+  const send = (path: string, method: string, body?: unknown) => app(new Request(`http://127.0.0.1:27556${path}`, {
+    method, headers: { authorization: "Bearer group-secret" }, ...(body !== undefined && { body: JSON.stringify(body) }),
+  }));
+  const members = ["first", "second"];
+  const guard = readCall(calls, "first", runtime())!.summary.guard!;
+  const confirm = { id: "first", startedAt: start, guard };
+  expect(readCall(calls, "second", runtime())?.notesState).toBe("unwritten");
+  expect(readdirSync(join(calls, "first"))).not.toContain(GROUP_NOTES_FILE);
+  expect((await send("/v2/guarded/notes", "POST", { id: "first", parts: members })).status).toBe(400);
+  const legacyNotes = await send("/v2/notes", "POST", confirm);
+  expect(legacyNotes.status).toBe(409);
+  expect(await legacyNotes.json()).toMatchObject({ code: "meeting_guard_required" });
+  const mismatch = { ...confirm, guard: { ...guard, count: 1 } };
+  expect((await send("/v2/guarded/notes", "POST", mismatch)).status).toBe(412);
+  expect((await send("/v2/guarded/notes", "POST", confirm)).status).toBe(202);
+  const state = storedGroupNotes(join(calls, "first"), guard.digest)!;
+  expect(state).toMatchObject({ state: "pending", attempts: 0, requestedMembership: guard.digest });
+  const grouped = readCall(calls, "first", runtime())!.summary;
+  writeGroupNotes(join(calls, "first"), { ...groupNotesFor(calls, grouped, runtime()), state: "failed", attempts: 3, nextAt: 99_999_999 });
+  expect((await send("/v2/guarded/notes", "POST", confirm)).status).toBe(202);
+  expect(storedGroupNotes(join(calls, "first"), guard.digest)).toMatchObject({ state: "pending", attempts: 0 });
+
+  const notes = { overview: "Both recordings", short_summary: "Both recordings", action_items: [], decisions: [], open_questions: [], keywords: [] };
+  const before = groupNotesFor(calls, grouped, runtime());
+  writeGroupNotes(join(calls, "first"), { membership: guard.digest, hash: before.hash, revision: "", state: "ready", attempts: 0, notes });
+  expect((await send("/v2/guarded/calls/second/title", "POST", { title: "Missing confirmation" })).status).toBe(400);
+  expect((await send("/v2/guarded/calls/second/title", "POST", { title: "Stale confirmation", guard: { ...guard, count: 1 } })).status).toBe(412);
+  expect((await send("/v2/guarded/calls/missing/title", "POST", { title: "Missing meeting", guard })).status).toBe(412);
+  expect((await send("/v2/guarded/calls/first", "DELETE")).status).toBe(400);
+  expect((await send("/v2/calls/first/title", "POST", { title: "Wrong route", guard })).status).toBe(409);
+  expect((await send(`/v2/calls/first?count=2&digest=${guard.digest}`, "DELETE")).status).toBe(409);
+  expect((await send("/v2/guarded/calls/second/title", "POST", { ...confirm, title: "Whole meeting" })).status).toBe(200);
+  expect(readCall(calls, "second", runtime())).toMatchObject({ summary: { title: "Whole meeting" }, notesState: "ready", notes });
+  expect(callMarkdown(calls, "second", runtime())).toContain("## Notes\n\nBoth recordings");
+  expect(readCall(calls, "second", { ...runtime(), perRecording: true })?.notes).toBeUndefined();
+  expect(callSummary(calls, "second", runtime())?.title).toBe("second");
+
+  expect((await send(`/v2/guarded/calls/first?count=1&digest=${guard.digest}`, "DELETE")).status).toBe(412);
+  expect((await send(`/v2/guarded/calls/first?count=2&digest=${guard.digest}`, "DELETE")).status).toBe(200);
+  expect(removals).toEqual([members]);
+
+  const boundary = { action: "split", id: "second", previousId: "first", guard };
+  expect((await send("/v2/group", "POST", boundary)).status).toBe(409);
+  expect((await send("/v2/guarded/group", "POST", { ...boundary, previousId: "old" })).status).toBe(412);
+  expect(await (await send("/v2/guarded/group", "POST", boundary)).json()).toEqual({ ok: true, id: "second" });
+  expect((await send("/v2/guarded/group", "POST", boundary)).status).toBe(412);
+  expect(readCall(calls, "second", runtime())?.summary.parts).toBeUndefined();
+  renameSync(join(calls, "first"), join(calls, "first~1"));
+  expect(readCall(calls, "second", runtime())?.summary.mergePrevious).toBe("first~1");
+  gap = 0;
+  const second = readCall(calls, "second", runtime())!.summary;
+  const merge = { ...boundary, action: "merge", previousId: "first~1", guard: membershipGuard([second]), previousGuard: second.mergePreviousGuard };
+  expect((await send("/v2/guarded/group", "POST", { ...merge, previousGuard: undefined })).status).toBe(400);
+  expect((await send("/v2/guarded/group", "POST", { ...merge, previousGuard: guard })).status).toBe(412);
+  expect(await (await send("/v2/guarded/group", "POST", merge)).json()).toEqual({ ok: true, id: "first~1" });
+  expect((await send("/v2/guarded/group", "POST", merge)).status).toBe(412);
+  expect(readCall(calls, "second", runtime())).toMatchObject({ notesState: "ready", notes });
+});
+
+test("guarded delete rejects an empty removal result", async () => {
+  const calls = join(root, "empty-removal");
+  makeCall(calls, "first", { "events.jsonl": [joined(1000), ev(2000, "call.ended")], "done.json": { status: "failed" } });
+  const runtime = () => rt();
+  const disk = { critical: () => false, status: () => null, markFull: () => {} };
+  const app = createApp({
+    secret: "guard", callsDir: calls, port: () => 27556, build: null, config: () => ({ apiKey: null, selfName: "" }), disk,
+    ingest: new Ingest({ callsDir: calls, disk, log: () => {} }), finishing: runtime, runtime, log: () => {},
+    remove: () => ({ ok: true, removed: [] }),
+  });
+  const url = "http://127.0.0.1:27556/v2";
+  const headers = { authorization: "Bearer guard" };
+  const { summary } = await (await app(new Request(`${url}/calls/first?groups=1`, { headers }))).json();
+  const query = `count=${summary.guard.count}&digest=${summary.guard.digest}`;
+  const response = await app(new Request(`${url}/guarded/calls/first?${query}`, { method: "DELETE", headers }));
+  expect([response.status, await response.text()]).toEqual([412, expect.stringContaining("changed")]);
+  expect((await app(new Request(`${url}/calls/first`, { method: "DELETE", headers }))).status).toBe(404);
+});
+
+
+test("legacy clients read individual recordings and cannot delete or rename part of a group", async () => {
+  const calls = join(root, "legacy-actions");
+  const runtime = () => rt({ mergeGapMinutes: 20 });
+  const start = 1_000_000;
+  for (const [id, at] of [["first", start], ["later", start + 60_000], ["single", start + 3_600_000]] as const) {
+    makeCall(calls, id, { "events.jsonl": [joined(at), ev(at + 10_000, "call.ended")], "done.json": { status: "failed" } });
+  }
+  const disk = { critical: () => false, status: () => null, markFull: () => {} };
+  const ingest = new Ingest({ callsDir: calls, disk, log: () => {} });
+  const app = createApp({
+    secret: "legacy", callsDir: calls, port: () => 27556, build: null, config: () => ({ apiKey: null, selfName: "" }), disk,
+    ingest, finishing: runtime, runtime, log: () => {},
+    remove: (id, startedAt, parts) => removeCall({
+      callsDir: calls, runtime, recording: () => [], ingest, store: () => null, log: () => {},
+    }, id, startedAt, parts),
+  });
+  const send = (path: string, method = "GET", body?: unknown) => app(new Request(`http://127.0.0.1:27556${path}`, {
+    method, headers: { authorization: "Bearer legacy" }, ...(body !== undefined && { body: JSON.stringify(body) }),
+  }));
+  expect((await (await send("/v2/status")).json()).meetingGuards).toBe(1);
+  expect((await (await send("/v2/calls")).json()).calls.map((call: { id: string }) => call.id)).toEqual(["single", "later", "first"]);
+  expect((await (await send("/v2/calls/later")).json()).summary.id).toBe("later");
+  expect((await (await send("/v2/calls/later?groups=1")).json()).summary.parts).toEqual(["first", "later"]);
+  const denied = await send(`/v2/calls/first?startedAt=${start}`, "DELETE");
+  expect(denied.status).toBe(409);
+  expect((await denied.json()).code).toBe("meeting_guard_required");
+  const rename = await send("/v2/calls/later/title", "POST", { title: "Unconfirmed" });
+  expect(rename.status).toBe(409);
+  expect((await rename.json()).code).toBe("meeting_guard_required");
+  expect((await send("/v2/calls/single/title", "POST", { title: "Single meeting" })).status).toBe(200);
+  expect(readdirSync(calls).sort()).toEqual(["first", "later", "single"]);
+  expect((await send("/v2/calls/single", "DELETE")).status).toBe(200);
+  expect(readdirSync(calls).filter(name => !name.startsWith(".")).sort()).toEqual(["first", "later"]);
+});
+
+test("a confirmed merge preserves both meetings' members and replaces an obsolete boundary", () => {
+  const calls = join(root, "merge-members");
+  for (const [id, at] of [["a", 1000], ["b", 121_000], ["c", 7_200_000], ["d", 7_320_000]] as const) {
+    makeCall(calls, id, { "events.jsonl": [joined(at), ev(at + 60_000, "call.ended")], "done.json": { status: "failed" } });
+  }
+  const boundary = join(calls, "c", "group-boundary.json");
+  const legacy = { action: "merge", previousKey: "b", mergedMembers: ["a", "b", "c", "d"] };
+  writeFileSync(boundary, JSON.stringify(legacy));
+  const runtime = rt({ mergeGapMinutes: 20 });
+  const meetings = listCalls(calls, 10, runtime);
+  expect(meetings.map(m => m.parts)).toEqual([["c", "d"], ["a", "b"]]);
+  const later = meetings[0]!;
+  const earlier = meetings[1]!;
+  expect(setGroupBoundary(calls, "c", "merge", runtime, undefined, "b", later.guard,
+    { ...earlier.guard!, digest: "0".repeat(64) })).toMatchObject({ ok: false, status: 412 });
+  expect(JSON.parse(readFileSync(boundary, "utf8"))).toEqual(legacy);
+  expect(setGroupBoundary(calls, "c", "merge", runtime, undefined, "b", later.guard, earlier.guard)).toEqual({ ok: true, id: "a" });
+  const merged = readCall(calls, "d", rt())!.summary;
+  expect(merged.parts).toEqual(["a", "b", "c", "d"]);
+  expect(setGroupBoundary(calls, "c", "split", runtime, undefined, "b", merged.guard)).toEqual({ ok: true, id: "c" });
+  expect(listCalls(calls, 10, rt()).map(m => m.parts)).toEqual([["c", "d"], ["a", "b"]]);
+});
+
+test("ready notes from older membership files remain readable for the same legacy transcripts", () => {
+  const calls = join(root, "legacy-ready-notes");
+  const start = 1_000_000;
+  const starts = [start, start + 60_000];
+  const ids = ["first", "later"];
+  const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+  const t = transcript("Synthetic meeting");
+  const transcriptDigest = digest([t.turns.map(turn => [turn.speakerName, turn.text, turn.startTime, turn.endTime, turn.via]), []]);
+  const oldKeys = ids.map((id, i) => JSON.stringify([id, 1, starts[i]]));
+  const oldMembership = digest(oldKeys);
+  const oldHash = digest(oldKeys.map(key => [key, "published", transcriptDigest, null, null]));
+  const notes = { overview: "Both recordings", short_summary: "Both recordings", action_items: [], decisions: [], open_questions: [], keywords: [] };
+  for (const [i, id] of ids.entries()) {
+    makeCall(calls, id, { "events.jsonl": [joined(starts[i]!), ev(starts[i]! + 10_000, "call.ended")],
+      "done.json": { status: "published" }, "transcript.json": { ...t, meetingDate: new Date(starts[i]!).toISOString() } });
+  }
+  const file = `group-notes-${oldMembership}.json`;
+  writeFileSync(join(calls, "first", file), JSON.stringify({ membership: oldMembership, hash: oldHash, revision: "",
+    state: "ready", attempts: 0, notes }));
+  const runtime = rt({ mergeGapMinutes: 20 });
+  expect(readCall(calls, "first", runtime)).toMatchObject({ notesState: "ready", notes });
+  expect(readdirSync(join(calls, "first")).filter(name => name.startsWith("group-notes"))).toEqual([file]);
 });

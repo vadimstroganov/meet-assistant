@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Meetings
+- Rejoining the same Meet room within 20 minutes shows one meeting in Recent and on the meetings page. The shared transcript and the Markdown export mark each rejoin. Use **Split here**, **Merge with previous meeting**, or the live `merge_gap_minutes` setting to change the grouping.
+- A meeting with rejoins gets notes for the whole meeting, written within the same hourly AI budget as the notes of single recordings. Use **Write notes** for an older meeting and **Try again** after a failure.
+- Rename or delete a whole meeting from its page. The page confirms which recordings the meeting holds before it changes anything, and asks again when that changed in the meantime.
+- Deleting a meeting is recovered after an interruption, and a deletion that could not be completed safely is reported by `meet-assistant status` and `meet-assistant doctor`.
+- Search, the CLI and the MCP tools still address single recordings, each with its own notes.
+
 ### Install and updates
 - `./install.sh` no longer fails now and then on macOS with a complete release in hand: it unpacked the release through a pipe, and the system `tar` could finish before `git` wrote the archive's last bytes.
 

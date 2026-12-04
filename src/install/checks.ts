@@ -4,6 +4,7 @@
 // says what is wrong and the command that fixes it. `--deep` adds the two checks that cost a request: one tiny STT
 // transcription (0.5 s of silence) and the AI provider's own tiny probe, run exactly as the summarizer would.
 
+import type { Database } from "bun:sqlite";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { ServiceStatus } from "../../extension/src/shared";
@@ -17,6 +18,8 @@ import { TRANSIENT_KINDS } from "../summarize/schema";
 import { decodeFlac, encodeFlac } from "../recorder/flac";
 import { liveStandby, pidAlive } from "../recorder/instance";
 import { serviceOrigin } from "../recorder/paths";
+import { pendingRemovalProblems } from "../recorder/remove";
+import { deletionStore } from "../recorder/removal-store";
 import { loadSecret } from "../recorder/secret";
 import { daemonStatus, hello } from "./daemon-client";
 import { buildIdFor, EXTENSION_MARKER, installedBuildId } from "./extension-fill";
@@ -38,6 +41,7 @@ export interface InstallCheckDeps {
   uid: number;
   now: () => Date;
   deep: boolean;
+  db?: Database | null;
   /** Whether a pid is a live process (the standby daemon's); the real check by default. */
   alive?: (pid: number) => boolean;
   /** What `--deep` builds the AI provider with, over the defaults (tests: a fake child runner). */
@@ -70,6 +74,12 @@ async function codecCheck(): Promise<DoctorCheck> {
 
 export async function runInstallChecks(d: InstallCheckDeps): Promise<DoctorCheck[]> {
   const checks: DoctorCheck[] = [];
+  const deletionCheck = (status?: ServiceStatus | null): void => {
+    const problems = status?.deletionProblems ?? pendingRemovalProblems(d.paths.recordingsDir, d.db ? deletionStore(d.db) : undefined);
+    if (problems.length) checks.push(warn("deletions", problems.join("; ")));
+  };
+  const invalidWindow = d.config.warnings.filter(warning => warning.includes("merge_gap_minutes"));
+  if (invalidWindow.length) checks.push(warn("rejoins", invalidWindow.join("; ")));
   const read = readInstallRecord(d.paths.installJson);
   if (read.kind !== "ok") {
     checks.push(warn("install", read.kind === "none"
@@ -77,6 +87,7 @@ export async function runInstallChecks(d: InstallCheckDeps): Promise<DoctorCheck
       : read.kind === "legacy"
         ? `${d.paths.installJson} is from the old meet-assistant install: run ./install.sh`
         : `${d.paths.installJson}: ${read.error} (run meet-assistant install --repair)`));
+    deletionCheck();
     checks.push(await codecCheck());
     return checks;
   }
@@ -196,6 +207,7 @@ export async function runInstallChecks(d: InstallCheckDeps): Promise<DoctorCheck
     ? ok("extension", `${extDir} (${built})${connected}`)
     : warn("extension", `${extProblems.join("; ")}: meet-assistant extension rebuild, then reload it in chrome://extensions${connected}`));
   if (daemon !== null) checks.push(...daemonChecks(daemon, d.now().getTime()));
+  deletionCheck(daemon);
 
   // updates: the last check; a rollback or a revert boot.js noted is its own line, never a failed check
   const update = updateView(readUpdateState(paths.stateDir));
@@ -261,6 +273,7 @@ export function daemonChecks(status: ServiceStatus, now: number): DoctorCheck[] 
   const checks: DoctorCheck[] = [];
   const configCheck = serviceConfigCheck((status as { config?: unknown }).config);
   if (configCheck !== null) checks.push(configCheck);
+  if (status.groupNotesActivationWarning) checks.push(warn("whole-meeting notes", status.groupNotesActivationWarning));
   const stt = status.stt;
   if (stt !== undefined) {
     const keyName = stt.provider === "deepinfra" ? "deepinfra_api_key" : "stt_api_key";

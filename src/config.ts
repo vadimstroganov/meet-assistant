@@ -74,6 +74,7 @@ export interface ConfigValues {
   autoUpdateDelayHours: number;
   updateToken: string | null;
   audioRetentionDays: number;
+  mergeGapMinutes: number;
 }
 
 export type ConfigSource = "explicit" | "file" | "none";
@@ -125,6 +126,7 @@ export const CONFIG_KEYS: readonly ConfigKey[] = [
   k("deepinfra_api_key", "deepinfraApiKey", "string", "live", { secret: true }),
   k("stt_api_key", "sttApiKey", "string", "live", { secret: true }),
   k("audio_retention_days", "audioRetentionDays", "number", "live", { min: 0 }),
+  k("merge_gap_minutes", "mergeGapMinutes", "integer", "live", { min: 0 }),
   // the service and the extension
   k("port", "port", "integer", "extension", { min: 1, max: 65535 }),
   k("extension_dir", "extensionDir", "path", "extension"),
@@ -221,6 +223,7 @@ export const DEFAULTS = {
   autoUpdateDelayHours: 12,
   updateToken: null,
   audioRetentionDays: 3,
+  mergeGapMinutes: 20,
 } as const satisfies Omit<ConfigValues, "dbPath" | "embedBaseUrl">;
 
 export class ConfigError extends Error {}

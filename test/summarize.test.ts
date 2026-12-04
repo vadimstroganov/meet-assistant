@@ -6,6 +6,7 @@ import { getPendingCalls, getCallDetail, saveSummary, setHidden, MAX_SUMMARY_ATT
 import { backlogCutoff, STUB_MODEL, stubSummary, summarize, type SummarizeDeps } from "../src/summarize";
 import { summaryFailure, type Summarizer, type SummaryFields, type SummaryRequest, type SummaryResult } from "../src/summarize/schema";
 import type { MeetingTranscript } from "../src/core/transcript";
+import { runWithModelFallback } from "../src/llm/models";
 import { transcript, turn } from "./helpers";
 
 const NOW = new Date("2026-05-29T10:00:00.000Z");
@@ -352,4 +353,56 @@ test("a short transcript's stub notes keep the chat label on a message", () => {
   ]);
   // A multi-line message is one bullet: its "- item" lines are not bullets of their own.
   expect(stub.overview).toBe("- **Test User**: Quick one.\n- **Test User (chat)**: https://example.com/x\n- **Test User (chat)**: Plan: / - item one / - item two");
+});
+
+for (const slots of [1, 2]) {
+  test(`fallback model attempts reserve individual slots (${slots} available)`, async () => {
+    const db = seeded();
+    const invoked: string[] = [];
+    let charged = 0;
+    const summarizer: Summarizer = {
+      managesAttempts: true,
+      run: req => runWithModelFallback({
+        key: "test", primary: "primary", fallback: "fallback", beforeAttempt: req.beforeAttempt,
+        run: async model => {
+          invoked.push(model);
+          return model === "primary" ? summaryFailure("Unavailable model", "model_unavailable")
+            : { ok: true, summary: NOTES, model };
+        },
+      }),
+    };
+    try {
+      const report = await summarize(db, {}, deps(summarizer, { runsLeft: () => slots - charged, onRun: () => charged++ }));
+      expect(invoked).toEqual(slots === 1 ? ["primary"] : ["primary", "fallback"]);
+      expect(charged).toBe(slots);
+      expect(report).toMatchObject({ ok: slots === 1 ? 0 : 1, failed: 0 });
+      expect(row(db, "C1").summary_attempts).toBe(0);
+      if (slots === 1) {
+        expect(report.stopped?.reason).toBe("budget");
+        expect(getPendingCalls(db, { now: NOW })).toEqual(["C1"]);
+      }
+    } finally { db.close(); }
+  });
+}
+
+test("a hidden recording is rechecked before a provider-managed fallback", async () => {
+  const db = seeded();
+  let runs = 0;
+  const summarizer: Summarizer = {
+    managesAttempts: true,
+    run: req => runWithModelFallback({
+      key: "test", primary: "primary", fallback: "fallback", beforeAttempt: req.beforeAttempt,
+      run: async () => {
+        runs++;
+        setHidden(db, "C1", true, "test");
+        return summaryFailure("Unavailable model", "model_unavailable");
+      },
+    }),
+  };
+  try {
+    const report = await summarize(db, {}, deps(summarizer));
+    expect(runs).toBe(1);
+    expect(report).toMatchObject({ failed: 0, discarded: 1 });
+    expect(row(db, "C1").summarized_at).toBeNull();
+  } finally { db.close(); }
 });

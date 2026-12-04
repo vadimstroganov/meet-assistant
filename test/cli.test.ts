@@ -486,10 +486,10 @@ test("version prints the code's version, the schema and where it runs from, as t
   expect(await runCli(["version"], h.deps)).toBe(0);
   expect(h.out.join("\n")).toContain(`version  ${VERSION}`);
   expect(h.out.join("\n")).toContain("channel  checkout");
-  expect(h.out.join("\n")).toContain("schema   code 10, database 10");
+  expect(h.out.join("\n")).toContain("schema   code 12, database 12");
   const json = harness();
   expect(await runCli(["version", "--json"], json.deps)).toBe(0);
-  expect(JSON.parse(json.out.join("\n"))).toMatchObject({ version: VERSION, channel: "checkout", schema: { code: 10, database: 10 }, installed: null });
+  expect(JSON.parse(json.out.join("\n"))).toMatchObject({ version: VERSION, channel: "checkout", schema: { code: 12, database: 12 }, installed: null });
 });
 
 test("version still works when the config file is broken", async () => {

@@ -12,7 +12,7 @@ to the speech-to-text provider (DeepInfra by default), and the transcript, sent 
 Claude or ChatGPT subscription). With a Voyage key for search by meaning, transcripts, notes and search queries also go
 to Voyage AI; without one, search is by words only and nothing is sent to Voyage.
 
-> Version 0.9, before 1.0. macOS is the daily driver; Linux works and is still marked beta.
+> Before 1.0. macOS is the daily driver; Linux works and is still marked beta.
 
 ## What you get
 
@@ -28,6 +28,8 @@ to Voyage AI; without one, search is by words only and nothing is sent to Voyage
   transcript, collect action items and decisions across calls.
 - **A meetings page in the extension**: every call with its notes and transcript, text search, copy and Markdown
   export, rename, delete.
+- **One meeting for rejoins.** Dropping out and rejoining the same room within 20 minutes stays one meeting, with one
+  transcript, the rejoins marked in it, and notes for the whole meeting.
 - **Updates that install themselves** from release tags, never during a call, with an automatic revert when a new
   version does not start.
 

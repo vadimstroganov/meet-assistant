@@ -42,9 +42,22 @@ export const ROUTES = {
   sttRetry: "/v2/stt/retry",
   configReload: "/v2/config/reload",
   storeRetry: "/v2/store/retry",
+  callGroup: "/v2/group",
+  callNotes: "/v2/notes",
 } as const;
 
+/** Persistent recording identity and manual grouping boundaries. */
+export const RECORDING_ID_FILE = "recording-id.json";
+export const GROUP_BOUNDARY = "group-boundary.json";
+export const PENDING_TITLE = "rename-pending.json";
+export const DELETION_JOURNAL = "delete.json";
+
 /** GET/DELETE /v2/calls/:id, /v2/calls/:id/markdown and POST /v2/calls/:id/title; the id is URI-encoded. */
+export const GUARDED_PREFIX = "/v2/guarded/";
+const V2_PREFIX = "/v2/";
+export const guardedRoute = (path: string): string => GUARDED_PREFIX + path.slice(V2_PREFIX.length);
+export const unguardedRoute = (path: string): string => V2_PREFIX + path.slice(GUARDED_PREFIX.length);
+
 export const CALL_ROUTE = /^\/v2\/calls\/([^/]+)(?:\/(markdown|title))?$/;
 export const callPath = (id: string, action?: "markdown" | "title"): string =>
   `${ROUTES.calls}/${encodeURIComponent(id)}${action === undefined ? "" : `/${action}`}`;

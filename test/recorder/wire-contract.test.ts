@@ -8,11 +8,16 @@ import { MAIN_HELLO as SHARED_MAIN_HELLO, linkProof } from "../../extension/src/
 import { linkSecret, serviceProof } from "../../src/recorder/secret";
 import {
   BUILD_DEFINES, BUILD_HEADER, CALL_ROUTE, LINK_SECRET_SUFFIX, MAIN_HELLO, MANIFEST_ORIGIN_PLACEHOLDER, META_HEADER, NONCE_PATTERN, ROUTES,
-  SERVICE_PROOF_SALT, callPath, linkProofInput, linkSecretInput, serviceProofInput,
+  GROUP_BOUNDARY, RECORDING_ID_FILE, PENDING_TITLE, DELETION_JOURNAL, GUARDED_PREFIX, guardedRoute, unguardedRoute, SERVICE_PROOF_SALT, callPath, linkProofInput, linkSecretInput, serviceProofInput,
 } from "../../src/recorder/wire-contract";
 import { REPO_ROOT } from "../helpers";
 
 test("the frozen identifiers keep their values", () => {
+  expect(DELETION_JOURNAL).toBe("delete.json");
+  expect(PENDING_TITLE).toBe("rename-pending.json");
+  expect(GUARDED_PREFIX).toBe("/v2/guarded/");
+  expect(RECORDING_ID_FILE).toBe("recording-id.json");
+  expect(GROUP_BOUNDARY).toBe("group-boundary.json");
   expect(MAIN_HELLO).toBe("gmc2-hello");
   expect(SHARED_MAIN_HELLO).toBe(MAIN_HELLO);
   expect(SERVICE_PROOF_SALT).toBe("gmc2:");
@@ -28,6 +33,7 @@ test("the frozen identifiers keep their values", () => {
     hello: "/v2/hello", build: "/v2/build", status: "/v2/status", calls: "/v2/calls", event: "/v2/event", pcm: "/v2/pcm",
     updateCheck: "/v2/update/check", updateActivate: "/v2/update/activate", updateInstall: "/v2/update/install", aiResume: "/v2/ai/resume",
     sttRetry: "/v2/stt/retry", configReload: "/v2/config/reload", storeRetry: "/v2/store/retry",
+    callGroup: "/v2/group", callNotes: "/v2/notes",
   });
 });
 
@@ -58,6 +64,9 @@ test("routes, nonces and call paths", () => {
   expect(NONCE_PATTERN.test("0123456789abcdef")).toBe(true);
   expect(NONCE_PATTERN.test("short")).toBe(false);
   expect(NONCE_PATTERN.test("ZZZZZZZZZZZZZZZZ")).toBe(false);
+  expect(guardedRoute(callPath("page-1~2", "title"))).toBe("/v2/guarded/calls/page-1~2/title");
+  expect(guardedRoute(ROUTES.callGroup)).toBe("/v2/guarded/group");
+  expect(unguardedRoute("/v2/guarded/calls/page-1")).toBe("/v2/calls/page-1");
   expect(callPath("page-1~2")).toBe("/v2/calls/page-1~2");
   expect(callPath("a b", "title")).toBe("/v2/calls/a%20b/title");
   expect(CALL_ROUTE.exec("/v2/calls/page-1/markdown")?.slice(1)).toEqual(["page-1", "markdown"]);

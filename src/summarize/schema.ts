@@ -88,9 +88,13 @@ export interface SummaryRequest {
   effort?: string;
   /** The call it is for, recorded next to a running CLI child so a restarted daemon can reap it. */
   callId?: string | null;
+  /** Reserves an hourly slot immediately before each model invocation. May stop an invocation by throwing. */
+  beforeAttempt?: () => void;
 }
 
 export interface Summarizer {
+  /** Calls beforeAttempt itself for each model invocation, including a fallback. */
+  readonly managesAttempts?: true;
   run(req: SummaryRequest): Promise<SummaryResult>;
 }
 
@@ -107,7 +111,7 @@ export interface AiProvider extends Summarizer {
   /** Installation, features and login, without a model call (claude auth status / codex login status). */
   check(): Promise<ProviderCheck>;
   /** One tiny real call: whether a paused provider works again. */
-  probe(): Promise<{ ok: true } | SummaryFailure>;
+  probe(beforeAttempt?: () => void): Promise<{ ok: true } | SummaryFailure>;
 }
 
 /** The adaptive timeout of one run: 180 s plus 4 s per 1000 transcript characters, at most 30 min. */

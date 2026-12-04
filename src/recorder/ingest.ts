@@ -19,7 +19,7 @@
 // done.json was removed by hand to finish a call again: the markers of what was done to its audio stay.
 
 import {
-  appendFileSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync, truncateSync,
+  appendFileSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync, truncateSync,
   writeFileSync, writeSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -28,6 +28,7 @@ import { storedCaptionItems } from "./channel-captions";
 import { readJson, readLines, writeJsonAtomic, type Log } from "./files";
 import { carriedJoin, continuation, joinCode, meetingChange } from "./parts";
 import { STREAM_INDEX, VOICE_RMS, type CallNext } from "./pipeline";
+import { createRecordingDirectory } from "./recording-id";
 import { setTitle, type RetitleListener } from "./transcript-file";
 
 export { VOICE_RMS };
@@ -278,6 +279,7 @@ export class Ingest {
   // When this process last stored a batch of a page (not an ignored or a repeated one): what "recording now" means.
   private readonly stored = new Map<string, number>();
   private readonly deleted = new Map<string, number>();
+  private removalNames: ReadonlySet<string> = new Set();
 
   constructor(private readonly o: {
     callsDir: string;
@@ -331,7 +333,20 @@ export class Ingest {
    */
   drop(page: string, at: number): void {
     for (const [name, time] of this.deleted) if (time < at - 24 * 3600_000) this.deleted.delete(name);
-    this.deleted.set(page, at);
+    this.deleted.set(page, Math.max(at, this.deleted.get(page) ?? -Infinity));
+  }
+
+  reserveRemovalNames(names: ReadonlySet<string>): void {
+    this.removalNames = names;
+  }
+
+  private occupied(name: string): boolean {
+    return this.removalNames.has(name) || lstatSync(join(this.o.callsDir, name), { throwIfNoEntry: false }) !== undefined;
+  }
+
+  private canWrite(page: string): boolean {
+    if (this.removalNames.has(page)) return false;
+    return lstatSync(join(this.o.callsDir, page), { throwIfNoEntry: false })?.isDirectory() !== false;
   }
 
   // The page's activity, rebuilt from its files after a restart when the directory is already there.
@@ -375,7 +390,7 @@ export class Ingest {
     const dir = join(this.o.callsDir, page);
     const redo = !existsSync(join(dir, "done.json"));
     let n = 1;
-    while (existsSync(`${dir}~${n}`)) n++;
+    while (this.occupied(`${page}~${n}`)) n++;
     const previous = `${dir}~${n}`;
     const numbers = readJson<{ part?: number; meetingPart?: number }>(join(dir, "part.json"));
     const { part, meetingPart, newMeeting, seed } = continuation({
@@ -390,7 +405,7 @@ export class Ingest {
     });
     renameSync(dir, previous);
     for (const key of [...this.seen.keys()]) if (key.startsWith(`${dir}/`)) this.seen.delete(key);
-    mkdirSync(dir, { recursive: true });
+    createRecordingDirectory(dir);
     writeJsonAtomic(join(dir, "part.json"), partFile(part, meetingPart, `${page}~${n}`));
     if (seed.length > 0) writeFileSync(join(dir, "events.jsonl"), `${seed.map((e) => JSON.stringify(e)).join("\n")}\n`);
     this.activity.set(page, { lastVoice: Date.now(), endedAt: null });
@@ -416,10 +431,10 @@ export class Ingest {
     const own = join(dir, OWN_PART_DIR);
     // What an attempt that failed before its finish left; that this call cannot remove is a failed finish, tried again.
     for (const path of [to, own]) rmSync(path, { recursive: true, force: true });
-    mkdirSync(to);
+    createRecordingDirectory(to);
     try {
       let n = 1;
-      while (existsSync(`${dir}~${n}`)) n++;
+      while (this.occupied(`${page}~${n}`)) n++;
       const events = readLines<StoredEvent>(join(dir, "events.jsonl"));
       const after = (e: StoredEvent): boolean => typeof e.t === "number" && e.t >= next.from;
       const { part, meetingPart, seed } = continuation({
@@ -489,8 +504,9 @@ export class Ingest {
   // the part in it kept as `<page>~n` (returned), or null when the page's directory could not be moved (logged).
   private takeNext(page: string, part: number, meetingPart?: number): string | null {
     const dir = join(this.o.callsDir, page);
+    if (!this.canWrite(page) || !lstatSync(join(dir, NEXT_PART_DIR), { throwIfNoEntry: false })?.isDirectory()) return null;
     let n = 1;
-    while (existsSync(`${dir}~${n}`)) n++;
+    while (this.occupied(`${page}~${n}`)) n++;
     const previous = `${dir}~${n}`;
     try {
       renameSync(dir, previous);
@@ -524,8 +540,8 @@ export class Ingest {
    */
   private keepOwn(dir: string): void {
     const own = join(dir, OWN_PART_DIR);
-    if (!existsSync(own)) return;
     try {
+      if (!lstatSync(own, { throwIfNoEntry: false })?.isDirectory()) return;
       for (const file of readdirSync(own)) {
         if (!STREAM_INDEX.test(file)) continue;
         const key = file.slice(0, -".jsonl".length);
@@ -568,9 +584,10 @@ export class Ingest {
     for (const name of names.sort((a, b) => suffix(b) - suffix(a))) {
       const dir = join(this.o.callsDir, name);
       const page = name.replace(/~\d+$/u, "");
-      if (name !== page && ID.test(page)) this.keepOwn(dir); // after the next part's move: a crash cut keepOwn short
       try {
-        if (!ID.test(page) || !existsSync(join(dir, NEXT_PART_DIR))) continue;
+        if (!ID.test(page) || !this.canWrite(name) || !this.canWrite(page)) continue;
+        if (name !== page) this.keepOwn(dir); // after the next part's move: a crash cut keepOwn short
+        if (!lstatSync(join(dir, NEXT_PART_DIR), { throwIfNoEntry: false })?.isDirectory()) continue;
         const numbers = readJson<{ part?: unknown; meetingPart?: unknown }>(join(dir, NEXT_PART_DIR, "part.json"));
         const part = numbers?.part;
         if (typeof part !== "number") continue;
@@ -621,7 +638,10 @@ export class Ingest {
 
   private callDir(page: string): string {
     const dir = join(this.o.callsDir, page);
-    mkdirSync(dir, { recursive: true });
+    if (!existsSync(dir)) {
+      mkdirSync(this.o.callsDir, { recursive: true });
+      createRecordingDirectory(dir);
+    }
     return dir;
   }
 
@@ -730,6 +750,7 @@ export class Ingest {
     const problem = pcmProblem(raw, body.length);
     if (problem !== null) return new Response(problem, { status: 400 });
     const meta = raw as PcmMeta;
+    if (!this.canWrite(meta.page)) return new Response("recording directory is unavailable", { status: 503 });
     if (meta.t0 < (this.deleted.get(meta.page) ?? -Infinity)) return new Response("ignored: call deleted");
     const rms = meta.rms.filter((r): r is number => typeof r === "number");
     const voiced = rms.some((r) => r > VOICE_RMS);
@@ -789,6 +810,7 @@ export class Ingest {
   // `page` is a validated call id: a page from the extension, or (for a rename) also an earlier part `page~n`, which
   // is always finished.
   recordEvent(event: { page: string; name: string; t: number; data?: unknown }): Response {
+    if (!this.canWrite(event.page)) return new Response("recording directory is unavailable", { status: 503 });
     if (event.t < (this.deleted.get(event.page) ?? -Infinity)) return new Response("ignored: call deleted");
     if (this.o.disk.critical()) return diskFull();
     this.heard.set(event.page, Date.now());

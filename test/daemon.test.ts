@@ -55,8 +55,9 @@ async function freePort(): Promise<number> {
 const base = (ctx: DaemonContext) => `http://127.0.0.1:${ctx.recorder.port()}`;
 const AUTH = { authorization: "Bearer s3cret" };
 
-test("recorderConfig takes the name, the call language, the STT provider and only that provider's key", () => {
-  expect(recorderConfig(testConfig())).toEqual({ selfName: "", language: "ru", apiKey: null, stt: { provider: "deepinfra", model: "openai/whisper-large-v3", baseUrl: null } });
+test("recorderConfig takes the name, the call language, the rejoin window, the STT provider and only that provider's key", () => {
+  expect(recorderConfig(testConfig())).toEqual({ selfName: "", language: "ru", apiKey: null, stt: { provider: "deepinfra", model: "openai/whisper-large-v3", baseUrl: null }, mergeGapMinutes: 20 });
+  expect(recorderConfig(testConfig({ mergeGapMinutes: 0 })).mergeGapMinutes).toBe(0);
   expect(recorderConfig(testConfig({ selfName: "Vadim Test", language: "en", deepinfraApiKey: "di" }))).toMatchObject({ selfName: "Vadim Test", language: "en", apiKey: "di" });
   expect(recorderConfig(testConfig({ sttProvider: "openai", deepinfraApiKey: "di", sttApiKey: null })).apiKey).toBeNull();
   expect(recorderConfig(testConfig({ sttProvider: "openai", deepinfraApiKey: "di", sttApiKey: "oa", sttModel: "whisper-1", sttBaseUrl: "http://127.0.0.1:9/v1" })))

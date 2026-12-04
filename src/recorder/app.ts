@@ -12,15 +12,21 @@
 //   POST /v2/event, /v2/pcm   ingest (ingest.ts): 400 malformed, 507 `disk_full` when nothing can be stored now
 //   anything else             a route a daemon part registered (DaemonContext.addRoute), bearer-protected, else 404
 
-import { callTitle, type ServiceStatus, type ServiceStatusExtras } from "../../extension/src/shared";
+import { existsSync, lstatSync } from "node:fs";
+import { join } from "node:path";
+import { DEFAULTS } from "../config";
+import { guardFor } from "./meeting-groups";
+import { callTitle, validMembershipGuard, type MembershipGuard, type ServiceStatus, type ServiceStatusExtras } from "../../extension/src/shared";
 import { serviceProof } from "./secret";
-import { BUILD_HEADER, CALL_ROUTE, META_HEADER, NONCE_PATTERN, ROUTES } from "./wire-contract";
+import { BUILD_HEADER, CALL_ROUTE, GUARDED_PREFIX, META_HEADER, NONCE_PATTERN, ROUTES, unguardedRoute } from "./wire-contract";
 import type { BuildAnswer } from "./build-answer";
-import { callId, callMarkdown, callSummary, listCalls, readCall, titleTime, type HiddenLookup, type NotesLookup, type Runtime } from "./calls";
+import { callId, callMarkdown, callSummary, groupNotesFor, listCalls, meetingSummary, readCall, readGroupNotesInput, titleTime, type HiddenLookup, type NotesLookup, type Runtime } from "./calls";
 import type { DiskInfo } from "./disk";
 import type { ExtensionTracker } from "./extension-tracker";
 import { isDiskFull, type Log } from "./files";
+import { groupHasTranscript, requestGroupNotes } from "./group-notes";
 import type { Ingest } from "./ingest";
+import { changedMembership, guardRequired, meetingForAction, setGroupBoundary } from "./meeting-action";
 import type { RemoveOutcome } from "./remove";
 
 const CALLS_LIMIT = 50;
@@ -47,10 +53,13 @@ export interface AppDeps {
   /** What GET /v2/build answers each worker (build-answer.ts); without it, `build` as it is (null: `{}`). */
   buildAnswer?: BuildAnswer;
   /** Read on every request, so a key or name set while the service runs applies at once. */
-  config: () => { apiKey: string | null; selfName: string };
+  config: () => { apiKey: string | null; selfName: string; mergeGapMinutes?: number };
   ingest: Pick<Ingest, "handlePcm" | "handleEvent" | "recordEvent">;
   disk: { status(): DiskInfo | null; markFull(): void };
   finishing: () => { current: string | null; queued: readonly string[] };
+  runtime?: () => Runtime;
+  onGroupChanged?: () => void;
+  checkGroupNotesOff?: () => Promise<string | null>;
   log: Log;
   /** The daemon's own optional parts of /v2/status (version, language, stt), read on every request. */
   statusExtras?: () => ServiceStatusExtras;
@@ -65,7 +74,11 @@ export interface AppDeps {
   /** The pages being recorded right now (the recorder's activity), for /v2/status `recording`. */
   recording?: () => string[];
   /** Deletes a meeting and its copies; absent when this app has no deletion service. */
-  remove?: (id: string, startedAt?: number) => RemoveOutcome;
+  remove?: (id: string, startedAt?: number, parts?: readonly string[], guard?: MembershipGuard) => RemoveOutcome;
+}
+
+function validStart(value: unknown): value is number | undefined {
+  return value === undefined || (typeof value === "number" && Number.isSafeInteger(value));
 }
 
 /** Whether the request names this server's loopback origin: `127.0.0.1:<port>` or `localhost:<port>`. */
@@ -76,8 +89,14 @@ export function loopbackHost(request: Request, url: URL, port: number | null): b
 }
 
 export function createApp(o: AppDeps): (request: Request) => Promise<Response> {
-  const runtime = (): Runtime => ({ ...o.finishing(), selfName: o.config().selfName });
+  const runtime = o.runtime ?? ((): Runtime => ({
+    ...o.finishing(), selfName: o.config().selfName, mergeGapMinutes: o.config().mergeGapMinutes,
+  }));
+  const forRead = (grouped: boolean): Runtime => ({ ...runtime(), perRecording: !grouped });
+  const withGuard = (summary: NonNullable<ReturnType<typeof callSummary>>) => ({ ...summary, guard: guardFor(summary) });
   const failingParts = new Set<number>();
+  const actionError = (outcome: { status: number; error: string; code?: string }) =>
+    Response.json({ error: outcome.error, ...(outcome.code && { code: outcome.code }) }, { status: outcome.status });
 
   // The daemon's parts in the order they were added (a later one wins on the same field), then the recorder's own.
   function status(): ServiceStatus {
@@ -98,49 +117,72 @@ export function createApp(o: AppDeps): (request: Request) => Promise<Response> {
       ...(extras as ServiceStatusExtras),
       // the recorder's own fields last: no extra may replace them
       ...(o.recording ? { recording: o.recording() } : {}),
+      meetingGuards: 1,
+      mergeGapMinutes: runtime().mergeGapMinutes ?? DEFAULTS.mergeGapMinutes,
       disk: o.disk.status(),
       apiKey: (o.config().apiKey ?? "") !== "",
       finishing: { current, queued: queued.length },
     };
   }
 
-  async function callRoute(request: Request, rawId: string, action: string): Promise<Response> {
-    let id: string | null = null;
+  async function callRoute(request: Request, rawId: string, action: string, guarded: boolean, grouped: boolean): Promise<Response> {
+    let id: string | undefined;
     try {
-      id = callId(decodeURIComponent(rawId));
+      id = callId(decodeURIComponent(rawId)) ?? undefined;
     } catch {
       // a malformed escape is a bad id like any other
     }
-    if (id === null) return new Response("bad id", { status: 400 });
+    if (!id) return new Response("bad id or unknown recording", { status: 400 });
     const notFound = new Response("not found", { status: 404 });
     if (request.method === "DELETE" && action === "" && o.remove) {
-      const rawStart = new URL(request.url).searchParams.get("startedAt");
+      const { searchParams } = new URL(request.url);
+      if (!guarded && (searchParams.has("parts") || searchParams.has("digest") || searchParams.has("count"))) return actionError(guardRequired);
+      const rawStart = searchParams.get("startedAt");
       const startedAt = rawStart === null ? undefined : Number(rawStart);
       if (rawStart !== null && (rawStart.trim() === "" || !Number.isFinite(startedAt) || !Number.isInteger(startedAt))) {
         return new Response("bad startedAt", { status: 400 });
       }
-      const result = o.remove(id, startedAt);
-      return result.ok ? Response.json({ removed: result.removed }) : new Response(result.error, { status: result.status });
+      const guard = guarded ? { count: Number(searchParams.get("count")), digest: searchParams.get("digest") } : undefined;
+      if (guarded && !validMembershipGuard(guard)) return new Response("bad membership guard", { status: 400 });
+      const expected = validMembershipGuard(guard) ? guard : undefined;
+      const target = meetingForAction(o.callsDir, id, runtime(), o.hidden, startedAt, expected);
+      if (!target.ok && (guarded || target.status !== 404 || existsSync(join(o.callsDir, id)))) return actionError(target);
+      const result = o.remove(target.ok ? target.summary.id : id, startedAt, guarded && target.ok ? target.members : undefined, expected);
+      if (!result.ok) return guarded ? actionError(result) : new Response(result.error, { status: result.status });
+      if (result.removed.length === 0) return guarded ? actionError(changedMembership) : notFound;
+      return Response.json({ removed: result.removed });
     }
     if (request.method === "GET" && action === "") {
-      const call = readCall(o.callsDir, id, runtime(), o.notes, o.hidden);
-      return call === null ? notFound : Response.json(call);
+      const call = readCall(o.callsDir, id, forRead(grouped), o.notes, o.hidden);
+      if (call === null) return notFound;
+      return Response.json(grouped ? { ...call, summary: withGuard(call.summary) } : call);
     }
     if (request.method === "GET" && action === "markdown") {
-      const markdown = callMarkdown(o.callsDir, id, runtime(), o.notes);
+      const markdown = callMarkdown(o.callsDir, id, forRead(grouped), o.notes, o.hidden);
       return markdown === null ? notFound : new Response(markdown, { headers: { "content-type": "text/markdown; charset=utf-8" } });
     }
     if (request.method === "POST" && action === "title") {
-      const body = (await request.json().catch(() => null)) as { title?: unknown } | null;
+      const body = (await request.json().catch(() => null)) as { title?: unknown; startedAt?: unknown; guard?: unknown; parts?: unknown } | null;
+      if (!guarded && (body?.parts !== undefined || body?.guard !== undefined)) return actionError(guardRequired);
       const title = callTitle(body?.title);
-      if (title === null) return new Response("bad title", { status: 400 });
-      if (callSummary(o.callsDir, id, runtime()) === null) return notFound;
+      const guard = guarded ? body?.guard : undefined;
+      if (title === null || !validStart(body?.startedAt) || (guarded && !validMembershipGuard(guard))) {
+        return new Response("bad title or meeting", { status: 400 });
+      }
+      const target = meetingForAction(o.callsDir, id, runtime(), o.hidden, body?.startedAt, validMembershipGuard(guard) ? guard : undefined);
+      if (!target.ok) return actionError(target);
+      id = target.summary.id;
+      for (const name of ["events.jsonl", "late-events.jsonl"]) {
+        const file = lstatSync(join(o.callsDir, id, name), { throwIfNoEntry: false });
+        if (file && !file.isFile()) return actionError({ status: 409, error: "The recording's event log is unavailable." });
+      }
       // The same path as the extension's events: a published call is renamed in place (transcript-file.ts setTitle),
       // one still being recorded or finished takes the title into its transcript, and a finished unpublished one keeps
       // it with its late events. Dated for the meeting the list shows (calls.ts titleTime).
       const recorded = o.ingest.recordEvent({ page: id, t: titleTime(o.callsDir, id, Date.now()), name: "call.title", data: { title } });
       if (!recorded.ok) return recorded;
-      return Response.json(callSummary(o.callsDir, id, runtime()));
+      const summary = guarded ? meetingSummary(o.callsDir, id, runtime(), o.hidden) : callSummary(o.callsDir, id, runtime());
+      return Response.json(guarded && summary ? withGuard(summary) : summary);
     }
     return notFound;
   }
@@ -168,10 +210,46 @@ export function createApp(o: AppDeps): (request: Request) => Promise<Response> {
       if (request.method === "GET" && url.pathname === ROUTES.calls) {
         const limit = Math.floor(Number(url.searchParams.get("limit") ?? CALLS_LIMIT));
         const clamped = Number.isFinite(limit) ? Math.min(CALLS_MAX, Math.max(1, limit)) : CALLS_LIMIT;
-        return Response.json({ calls: listCalls(o.callsDir, clamped, runtime(), o.hidden) });
+        const grouped = url.searchParams.get("groups") === "1";
+        const calls = listCalls(o.callsDir, clamped, forRead(grouped), o.hidden);
+        return Response.json({ calls: grouped ? calls.map(withGuard) : calls });
       }
-      const call = CALL_ROUTE.exec(url.pathname);
-      if (call !== null) return await callRoute(request, call[1]!, call[2] ?? "");
+      const guarded = url.pathname.startsWith(GUARDED_PREFIX);
+      const path = guarded ? unguardedRoute(url.pathname) : url.pathname;
+      const call = CALL_ROUTE.exec(path);
+      if (call !== null) return await callRoute(request, call[1]!, call[2] ?? "", guarded, url.searchParams.get("groups") === "1");
+      if (request.method === "POST" && path === ROUTES.callNotes) {
+        if (!guarded) return actionError(guardRequired);
+        const body = await request.json().catch(() => null);
+        const id = callId(body?.id);
+        if (!id || !validMembershipGuard(body?.guard)) return new Response("bad meeting", { status: 400 });
+        const off = await o.checkGroupNotesOff?.();
+        const rt = runtime();
+        const target = meetingForAction(o.callsDir, id, rt, o.hidden, undefined, body.guard);
+        if (!target.ok) return actionError(target);
+        const reason = off ?? rt.groupNotesOffReason;
+        if (reason || !groupHasTranscript(target.summary) ||
+            !readGroupNotesInput(o.callsDir, target.summary, rt)?.transcript?.turns.length) {
+          return actionError({ error: reason || "Whole-meeting notes are unavailable.", status: 409 });
+        }
+        requestGroupNotes(join(o.callsDir, target.summary.id), groupNotesFor(o.callsDir, target.summary, rt), body.guard.digest);
+        o.onGroupChanged?.();
+        return Response.json({ ok: true }, { status: 202 });
+      }
+      if (request.method === "POST" && path === ROUTES.callGroup) {
+        if (!guarded) return actionError(guardRequired);
+        const body = await request.json().catch(() => null);
+        const id = callId(body?.id);
+        const previousId = callId(body?.previousId);
+        if (!id || !previousId || !validMembershipGuard(body?.guard) ||
+            (body.action !== "split" && (body.action !== "merge" || !validMembershipGuard(body.previousGuard)))) {
+          return new Response("bad group boundary", { status: 400 });
+        }
+        const outcome = setGroupBoundary(o.callsDir, id, body.action, runtime(), o.hidden, previousId, body.guard, body.previousGuard);
+        if (!outcome.ok) return actionError(outcome);
+        o.onGroupChanged?.();
+        return Response.json(outcome);
+      }
       if (request.method === "POST" && url.pathname === ROUTES.event) return o.ingest.handleEvent(await request.json().catch(() => null));
       if (request.method === "POST" && url.pathname === ROUTES.pcm) {
         let meta: unknown = null;

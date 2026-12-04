@@ -113,6 +113,8 @@ test("when the open call is asked for again: notes being written, a call not sto
   }
   expect(due({ notesState: "failed" }, NOTES_POLL_MS)).toBe(false);
   expect(due({ notesState: "failed" }, FAILED_POLL_MS)).toBe(true);
+  expect(due({ notesState: "unwritten" }, NOTES_POLL_MS)).toBe(false);
+  expect(due({ notesState: "unwritten" }, FAILED_POLL_MS)).toBe(true);
   for (const notesState of ["ready", "off"] as const) expect(due({ notesState }, 3_600_000)).toBe(false);
   // Not stored yet: asked again while the call is fresh, from a service that stores calls and writes notes.
   expect(due({}, NOTES_POLL_MS)).toBe(true);
