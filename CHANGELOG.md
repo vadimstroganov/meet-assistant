@@ -5,6 +5,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Install and updates
+- `./install.sh` no longer fails now and then on macOS with a complete release in hand: it unpacked the release through a pipe, and the system `tar` could finish before `git` wrote the archive's last bytes.
+
 ## [0.9.11] - 2026-12-04
 
 The first public release, on GitHub.

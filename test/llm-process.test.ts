@@ -79,7 +79,8 @@ test("a grandchild holding the pipes cannot block the reads: they are raced agai
 test("child.json names the running child and its call, and is removed when it ends", async () => {
   const work = join(root, "work-track");
   const seen = join(root, "seen.json");
-  const cmd = script("track.sh", `cat "${work}/${CHILD_FILE}" > "${seen}"`);
+  // The record is written just after the spawn, so the child waits for it instead of racing the parent.
+  const cmd = script("track.sh", `for i in $(seq 1 100); do [ -s "${work}/${CHILD_FILE}" ] && break; sleep 0.05; done\ncat "${work}/${CHILD_FILE}" > "${seen}"`);
   await runChild({ cmd, args: [], env: ENV, timeoutMs: 5000, track: { workDir: work, callId: "meet:abc" } });
   const record = JSON.parse(readFileSync(seen, "utf8"));
   expect(record).toMatchObject({ callId: "meet:abc", cmd });
@@ -142,11 +143,12 @@ test("reapStaleChild kills a leftover child group, leaves a reused pid alone, fo
 
 test("reapStaleChild with the real ps: an orphaned group from a dead daemon is killed", async () => {
   const work = join(root, "work-real");
-  const cmd = script("orphan-cli.sh", "sleep 30");
-  const orphan = Bun.spawn([cmd], { detached: true, stdout: "ignore", stderr: "ignore", stdin: "ignore" });
+  const ready = join(work, "orphan.ready");
   mkdirSync(work, { recursive: true });
+  const cmd = script("orphan-cli.sh", `printf ready > "${ready}"\nsleep 30`);
+  const orphan = Bun.spawn([cmd], { detached: true, stdout: "ignore", stderr: "ignore", stdin: "ignore" });
   writeFileSync(join(work, CHILD_FILE), JSON.stringify({ pid: orphan.pid, pgid: orphan.pid, callId: null, startedAt: "x", cmd }));
-  await eventually(() => alive(orphan.pid));
+  expect(await eventually(() => existsSync(ready))).toBe(true);
   expect(await reapStaleChild(work)).toBe("reaped");
   await orphan.exited;
   expect(alive(orphan.pid)).toBe(false);

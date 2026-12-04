@@ -276,7 +276,11 @@ else
     (cd "$REPO" && "$BUN_EXEC" install --frozen-lockfile && "$BUN_EXEC" scripts/release.ts --no-commit "$VERSION" --out "$VDIR.partial")
   else
     mkdir -p "$VDIR.partial"
-    git -C "$REPO" archive --format=tar "$REF" dist | tar -x -f - -C "$VDIR.partial" --strip-components 1
+    # BSD tar can finish before git writes the final padding and make pipefail reject a complete release.
+    archive="$VDIR.partial/.install-dist.tar"
+    git -C "$REPO" archive --format=tar --output="$archive" "$REF" dist
+    tar -x -f "$archive" -C "$VDIR.partial" --strip-components 1
+    rm "$archive"
   fi
   [ -f "$VDIR.partial/meet-assistant.js" ] || die "$REF did not yield a release (no meet-assistant.js)"
   printf '{"channel":"%s","ref":"%s","commit":"%s"}\n' "$CHANNEL" "$REF" "$COMMIT" > "$VDIR.partial/source.json"

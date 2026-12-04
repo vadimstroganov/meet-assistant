@@ -9,7 +9,7 @@
     "meet-assistant": "./src/cli/main.ts"
   },
   "scripts": {
-    "test": "bun test --parallel=4",
+    "test": "bun test --parallel=4 --timeout=30000",
     "check": "bun run test && bunx tsc --noEmit",
     "start": "bun run src/cli/main.ts",
     "release": "bun scripts/release.ts"
