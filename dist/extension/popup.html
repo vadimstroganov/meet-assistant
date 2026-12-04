@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Meet Assistant</title>
+  <link rel="stylesheet" href="base.css">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body class="popup">
+  <header class="bar">
+    <img class="logo" src="img/mascot-icon.png" alt="" width="30" height="30">
+    <span class="wordmark">Meet Assistant</span>
+    <span id="version" class="version-slot" aria-live="polite" hidden></span>
+  </header>
+
+  <main>
+    <section id="hero" class="hero-slot" aria-live="polite"></section>
+
+    <section class="recent" aria-labelledby="recent-title">
+      <div class="recent-head">
+        <h2 id="recent-title">Recent</h2>
+        <button class="link" id="all" type="button">All meetings</button>
+      </div>
+      <ul id="recent" class="rows"></ul>
+    </section>
+  </main>
+
+  <footer class="auto">
+    <div class="auto-text">
+      <div class="auto-line">
+        <label for="auto" class="auto-label">Auto-record calls</label>
+        <span class="tip-wrap">
+          <button class="icon-btn tip-btn" type="button" aria-describedby="auto-tip" aria-label="What is this?"></button>
+          <span role="tooltip" id="auto-tip" class="tip">Record every Google Meet call you join, without a click. Takes effect from your next call.</span>
+        </span>
+      </div>
+      <p class="consent">Always tell participants when you record.</p>
+    </div>
+    <input type="checkbox" role="switch" id="auto" class="switch">
+  </footer>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

@@ -5,6 +5,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.9.11] - 2026-12-04
+
 The first public release, on GitHub.
 
 ### Install and updates

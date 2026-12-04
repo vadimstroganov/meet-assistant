@@ -1,0 +1,181 @@
+/* Toolbar popup. One memorable thing: the mascot, whose pose is the state of the call, peeking over the call card. */
+
+.popup { width: 360px; padding: 14px 16px 0; overflow-x: hidden; }
+
+.bar { display: flex; align-items: center; gap: 10px; height: 32px; }
+.logo { width: 30px; height: 30px; object-fit: contain; }
+.wordmark { font: 700 16px/1 var(--display); letter-spacing: -0.2px; white-space: nowrap; }
+.bar .update-detail { display: none; } /* 328 px hold the wordmark and "Update"; the version is in the tooltip */
+
+.hero-slot { margin-top: 12px; }
+
+/* ---- call card (in a call) ---- */
+.card {
+  position: relative; margin-top: 40px;
+  padding: 16px 18px 16px; border-radius: var(--r-card);
+  background: var(--mint-soft);
+  animation: rise 0.45s var(--ease) both;
+}
+.card.is-paused { background: var(--sunken); }
+.card-mascot {
+  position: absolute; right: 6px; top: -62px; width: 104px; height: auto;
+  filter: drop-shadow(0 6px 10px rgb(46 50 85 / 0.12));
+  animation: pop 0.55s var(--ease) both;
+  pointer-events: none;
+}
+.card.is-live .card-mascot { animation: pop 0.55s var(--ease) both, bob 3.2s ease-in-out 0.6s infinite; }
+.card-title-row { display: flex; align-items: flex-start; gap: 2px; padding-right: 92px; min-height: 44px; }
+.card-title {
+  font: 800 19px/1.25 var(--body); letter-spacing: -0.1px;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.card-title-row .icon-btn { width: 30px; height: 30px; margin-top: -3px; }
+.title-input {
+  width: 100%; font: 800 18px/1.3 var(--body);
+  padding: 4px 10px; border-radius: 12px; border: 2px solid var(--mint-press);
+  background: var(--surface); color: var(--ink);
+}
+
+.state-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-weight: 700; }
+.state-row .icon { color: var(--muted); }
+.live-dot { position: relative; width: 10px; height: 10px; border-radius: 999px; background: var(--live-dot); flex: none; }
+.live-dot::after {
+  content: ""; position: absolute; inset: -5px; border-radius: 999px; border: 2px solid var(--live-dot);
+  opacity: 0; animation: ping 1.8s var(--ease) infinite;
+}
+.timer {
+  margin-top: 2px; font: 700 42px/1.1 var(--display); letter-spacing: -1px;
+  color: var(--live); font-variant-numeric: tabular-nums;
+}
+.card-note { margin-top: 6px; color: var(--muted); max-width: 30ch; }
+
+.people { display: flex; align-items: center; gap: 10px; margin-top: 10px; min-height: 28px; color: var(--muted); }
+.people .stack { display: flex; }
+.people .stack .avatar + .avatar { margin-left: -7px; }
+.people .avatar { box-shadow: 0 0 0 2px var(--mint-soft); }
+.card.is-paused .people .avatar { box-shadow: 0 0 0 2px var(--sunken); }
+
+.card .btn { width: 100%; margin-top: 12px; }
+
+/* ---- the call's language: a quiet pill that opens a small card (customizable select; a plain select elsewhere) ---- */
+.lang, .lang::picker(select) { appearance: base-select; }
+.lang {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  min-height: 30px; padding: 0 8px 0 10px; border: 0; border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 70%, transparent); color: var(--ink);
+  font: 700 13px/1 var(--body); cursor: pointer;
+  transition: background-color 0.15s var(--ease);
+}
+.lang:hover, .lang:open { background: var(--surface); }
+.lang > button { display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: inherit; }
+.lang > button .icon { width: 15px; height: 15px; color: var(--mint-ink); }
+.lang > button .caret { width: 11px; height: 11px; color: var(--muted); transition: rotate 0.2s var(--ease); }
+.lang:open > button .caret { rotate: 180deg; }
+.lang::picker-icon { display: none; } /* the caret in the button stands in for it */
+.state-row .lang { margin-left: auto; margin-block: -5px; } /* taller than the line: it must not grow the row */
+.state-row .lang::picker(select) { position-area: block-end span-inline-start; }
+.center .lang { margin-top: 10px; background: var(--surface); box-shadow: var(--shadow); }
+.center .lang:focus-visible { box-shadow: var(--focus), var(--shadow); } /* its elevation would hide the focus ring */
+/* The picker takes some of the mascot's room, like a warning does: Chrome caps a popup at 600 px. */
+.center.has-lang .center-mascot { width: 96px; }
+.center.has-lang.has-warn .center-mascot { width: 72px; }
+
+.lang::picker(select) {
+  min-width: max(anchor-size(width), 150px); margin: 6px 0; padding: 6px;
+  border: 0; border-radius: var(--r-row); background: var(--surface); color: var(--ink); box-shadow: var(--shadow);
+  opacity: 0; translate: 0 -4px;
+  transition: opacity 0.15s var(--ease), translate 0.2s var(--ease), overlay 0.2s allow-discrete, display 0.2s allow-discrete;
+}
+.lang:open::picker(select) { opacity: 1; translate: 0 0; }
+@starting-style { .lang:open::picker(select) { opacity: 0; translate: 0 -4px; } }
+.lang option {
+  display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 12px;
+  border-radius: 999px; font: 700 14px/1 var(--body); color: var(--ink);
+}
+.lang option:hover, .lang option:focus-visible { background: var(--sunken); }
+.lang option:checked { background: var(--mint-soft); color: var(--mint-ink); }
+.lang option::checkmark { order: 1; margin-left: auto; }
+.card .btn-outline .icon { width: 14px; height: 14px; }
+
+.warn {
+  display: flex; gap: 8px; align-items: flex-start; margin-top: 12px; padding: 10px 12px;
+  border-radius: 14px; background: var(--danger-soft); color: var(--danger); font-size: 13px; font-weight: 700;
+}
+.warn .icon { margin-top: 1px; }
+/* Something that waits for the user rather than something broken: the marker yellow, like "Will retry". */
+.warn.is-info { background: var(--marker-soft); color: var(--marker-ink); }
+/* A call recorded with a problem: no timer, no people, just what went wrong (coral) and what to do. */
+.card.has-trouble { background: var(--sunken); }
+.state-row.is-trouble, .state-row.is-trouble .icon { color: var(--danger); }
+.trouble-note { margin-top: 6px; }
+.trouble-note code { font: 700 13px/1.4 var(--body); background: var(--surface); padding: 1px 6px; border-radius: 6px; white-space: nowrap; }
+
+/* A note in the people's place on a card that is otherwise fine. */
+.card-warn { display: flex; gap: 8px; align-items: flex-start; margin-top: 10px; min-height: 28px; color: var(--danger); font-size: 13px; font-weight: 700; }
+.card-warn .icon { margin-top: 1px; }
+.card-warn code { font: inherit; }
+
+/* ---- centered hero (not in a call) ---- */
+.center { display: grid; justify-items: center; text-align: center; padding: 0 8px 2px; animation: rise 0.45s var(--ease) both; }
+.center-mascot { width: 112px; height: auto; animation: pop 0.55s var(--ease) both; position: relative; z-index: 1; }
+.wave { width: 170px; height: 16px; margin-top: -12px; color: var(--mint); }
+.center h1 { margin-top: 8px; font: 700 21px/1.2 var(--display); letter-spacing: -0.3px; }
+.center p { margin-top: 6px; color: var(--muted); max-width: 30ch; }
+/* What to check when the service will not stay on (macOS Login Items): quieter than the fix above it. */
+.center .center-hint { margin-top: 8px; max-width: 34ch; font-size: 12.5px; line-height: 1.4; }
+.center code { font: 700 13px/1.4 var(--body); color: var(--ink); background: var(--sunken); padding: 1px 6px; border-radius: 6px; white-space: nowrap; }
+.center .btn { margin-top: 14px; }
+.center .warn { justify-self: stretch; margin-top: 14px; text-align: left; }
+/* A command inside a note wraps with the sentence (a long one would push the popup sideways); a faint tint sets it apart. */
+.warn code, .center .warn code {
+  font: inherit; color: inherit; white-space: normal; overflow-wrap: anywhere;
+  background: color-mix(in srgb, currentColor 9%, transparent); padding: 0 4px; border-radius: 5px;
+}
+/* The warning takes some of the mascot's room: Chrome caps a popup at 600 px. */
+.center.has-warn .center-mascot { width: 88px; }
+
+/* ---- recent ---- */
+.recent { margin-top: 16px; }
+.recent-head { display: flex; align-items: baseline; justify-content: space-between; }
+.recent-head h2 { font: 700 15px/1.2 var(--display); letter-spacing: -0.2px; }
+.rows { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 8px; }
+.rows > li { min-width: 0; }
+.row {
+  width: 100%; display: flex; align-items: center; gap: 12px; text-align: left;
+  padding: 10px 12px 10px 14px; border: 0; border-radius: var(--r-row);
+  background: var(--surface); box-shadow: var(--shadow);
+  transition: transform 0.15s var(--ease);
+}
+.row:hover { transform: translateY(-1px); }
+.row:active { transform: translateY(0) scale(0.99); }
+.row-text { min-width: 0; flex: 1; }
+.row-title { display: block; font-weight: 800; font-size: 14.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row-sub { display: block; margin-top: 1px; font-size: 12.5px; color: var(--muted); }
+.row.skeleton-row { height: 58px; box-shadow: none; }
+.recent-empty { margin-top: 10px; padding: 14px; border-radius: var(--r-row); background: var(--sunken); color: var(--muted); text-align: center; }
+
+/* ---- footer ---- */
+/* The switch on the right; on the left its label and, under it, a standing reminder about consent. Chrome caps a popup
+   at 600 px, so the reminder shares the switch's row instead of adding one. */
+.auto {
+  display: flex; align-items: center; gap: 12px; margin: 12px -16px 0; padding: 8px 16px 10px;
+  border-top: 1px solid var(--line); background: var(--paper);
+}
+.auto-text { flex: 1; min-width: 0; }
+.auto-line { display: flex; align-items: center; gap: 4px; }
+.consent { margin-top: 1px; font-size: 12.5px; line-height: 1.3; color: var(--muted); }
+.auto-label { font-weight: 800; cursor: pointer; }
+.tip-wrap { position: relative; display: flex; }
+.tip-btn { width: 28px; height: 28px; margin-block: -4px; } /* a larger target than the line it sits on */
+.tip {
+  position: absolute; left: -60px; bottom: 36px; width: 240px; padding: 10px 12px; border-radius: 14px;
+  background: var(--ink); color: var(--paper); font-size: 12.5px; line-height: 1.4; font-weight: 500;
+  opacity: 0; transform: translateY(4px); pointer-events: none; transition: opacity 0.15s, transform 0.15s var(--ease);
+}
+.tip-btn:hover + .tip, .tip-btn:focus-visible + .tip { opacity: 1; transform: none; }
+
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+@keyframes pop { from { opacity: 0; transform: translateY(8px) scale(0.92); } }
+@keyframes bob { 50% { transform: translateY(-3px) rotate(-1.5deg); } }
+@keyframes ping { 0% { opacity: 0.7; transform: scale(0.6); } 100% { opacity: 0; transform: scale(1.5); } }
