@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>My meetings · Meet Assistant</title>
+  <link rel="icon" href="img/mascot-icon.png">
+  <link rel="stylesheet" href="base.css">
+  <link rel="stylesheet" href="meetings.css">
+</head>
+<body class="page">
+  <aside class="side">
+    <div class="brand">
+      <img class="logo" src="img/mascot-icon.png" alt="" width="40" height="40">
+      <div class="brand-text">
+        <span class="wordmark">Meet Assistant</span>
+        <span id="version" class="version-slot" aria-live="polite" hidden></span>
+      </div>
+    </div>
+    <h1 class="side-title">My meetings</h1>
+    <label class="search">
+      <span class="search-icon" id="list-search-icon"></span>
+      <input id="list-search" type="search" placeholder="Search meetings" aria-label="Search meetings" autocomplete="off">
+    </label>
+    <nav id="list" class="list" aria-label="Meetings"></nav>
+  </aside>
+  <main id="main" class="main" tabindex="-1"></main>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="meetings.js"></script>
+</body>
+</html>

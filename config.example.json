@@ -1,0 +1,20 @@
+{
+  "deepinfra_api_key": "your-deepinfra-key",
+  "voyage_api_key": "your-voyage-key-or-delete-this-line",
+  "self_name": "Your Name",
+  "language": "ru",
+  "output_language": "ru",
+  "llm_provider": "auto",
+  "claude_model": "sonnet",
+  "claude_effort": "medium",
+  "codex_effort": "medium",
+  "ai_max_summaries_per_hour": 6,
+  "embed_provider": "voyage",
+  "embed_model": "voyage-4",
+  "embed_dim": 1024,
+  "port": 27190,
+  "extension_key": true,
+  "auto_update": true,
+  "auto_update_delay_hours": 12,
+  "audio_retention_days": 3
+}

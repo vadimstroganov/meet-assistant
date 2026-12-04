@@ -1,0 +1,9 @@
+DESIGN BIBLE (identical across every image of this set):
+- Product: "Meet Assistant", a Chrome extension that records Google Meet calls and makes transcripts. English interface.
+- Presentation: the UI shown alone, NOT inside a phone. Flat soft backdrop #EEF3EF with even margins, the UI surface centered, soft shadow tinted navy (never black). Text must be large and crisp.
+- Mascot: the kawaii green fruit character with a brown pit from the attached reference sheet. Reuse it EXACTLY (same proportions, face, colours, navy outline), as a sticker with a thin cream outline. Never redraw it differently.
+- Palette: paper #FBF9F2 (app background), mint #4DE3B6 (brand, primary buttons, on-state), mint soft #D5F7EB (hero card), ink navy #2E3255 (text, outlines), muted #6B7096 (secondary text), marker yellow #FFE253 (only for search highlights, like a highlighter pen stroke behind words), live orange #FF7A3D (only for the "recording now" state: its dot and timer accent). Nothing else: no purple, no blue gradients, no glass.
+- Type: headings and numbers in a rounded bold wide display face (like "Unbounded"); body in a soft rounded sans (like "M PLUS Rounded 1c"). Sentence case everywhere, no all-caps labels, no em dashes.
+- Shapes: containers 24px radius, list rows 16px, every button and chip fully pill-shaped. Icons: rounded bold line icons, one family.
+- Decorative asset: one hand-drawn thin mint wavy line (like a sound wave / doodle swirl) used sparingly behind the mascot. Very subtle paper grain on the background.
+- Mood: playful, friendly, cozy and wholesome, calm; generous spacing; readable, never cramped.

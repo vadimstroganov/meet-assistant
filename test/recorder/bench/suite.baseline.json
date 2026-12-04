@@ -1,0 +1,295 @@
+{
+  "schema": "gmc2-bench-suite@1",
+  "note": "Aggregates only: numbers per fixture, no names and no transcript text. Written by v2/bench/suite.ts --write-baseline; the tolerances are score.ts's TOLERANCE.",
+  "variant": "repaired",
+  "fixtures": {
+    "muf8t6af-o7re18": {
+      "commit": "76b889a",
+      "dirty": true,
+      "recordedAt": "2026-09-24T17:39:04.445Z",
+      "metrics": {
+        "turns": 297,
+        "words": {
+          "ours": 6648,
+          "reference": 6412,
+          "captions": 6371
+        },
+        "wer": {
+          "ref": 6412,
+          "hyp": 6648,
+          "hits": 5502,
+          "sub": 664,
+          "del": 246,
+          "ins": 482,
+          "wer": 0.2171
+        },
+        "werInOrder": {
+          "ref": 6412,
+          "hyp": 6648,
+          "hits": 5913,
+          "sub": 294,
+          "del": 205,
+          "ins": 441,
+          "wer": 0.1466
+        },
+        "captionsWer": 0.2177,
+        "offset": {
+          "sec": 1.197,
+          "anchors": 2701
+        },
+        "agreement": {
+          "wordNamed": {
+            "agree": 5466,
+            "total": 5502,
+            "share": 0.9935
+          },
+          "wordAll": {
+            "agree": 5466,
+            "total": 5502,
+            "share": 0.9935
+          },
+          "timeNamed": {
+            "agree": 6487,
+            "total": 6634,
+            "share": 0.9778
+          },
+          "timeTurnNamed": {
+            "agree": 242,
+            "total": 289,
+            "share": 0.8374
+          },
+          "turnNamed": {
+            "agree": 223,
+            "total": 234,
+            "share": 0.953
+          },
+          "turnAll": {
+            "agree": 223,
+            "total": 234,
+            "share": 0.953
+          }
+        },
+        "speakerN": {
+          "turns": 4,
+          "words": 9,
+          "labels": 2
+        },
+        "lost": {
+          "runs": {
+            "words": 96,
+            "spans": 4
+          },
+          "sentences": {
+            "count": 7,
+            "words": 82
+          }
+        },
+        "fillers": {
+          "dropped": 57,
+          "contradicted": 0,
+          "kept": 3
+        },
+        "drops": {
+          "hard_phrase_or_sound_tag": 37,
+          "soft_phrase_unsupported": 35,
+          "low_logprob_low_support": 6,
+          "no_acoustic_support": 2,
+          "filler_without_caption": 57
+        },
+        "requests": 15
+      }
+    },
+    "mufhg3ie-jioinn": {
+      "commit": "76b889a",
+      "dirty": true,
+      "recordedAt": "2026-09-24T17:39:04.445Z",
+      "metrics": {
+        "turns": 449,
+        "words": {
+          "ours": 8395,
+          "reference": 7575,
+          "captions": 8083
+        },
+        "wer": {
+          "ref": 7575,
+          "hyp": 8395,
+          "hits": 6549,
+          "sub": 814,
+          "del": 212,
+          "ins": 1032,
+          "wer": 0.2717
+        },
+        "werInOrder": {
+          "ref": 7575,
+          "hyp": 8395,
+          "hits": 7082,
+          "sub": 331,
+          "del": 162,
+          "ins": 982,
+          "wer": 0.1947
+        },
+        "captionsWer": 0.2875,
+        "offset": {
+          "sec": 1.034,
+          "anchors": 3072
+        },
+        "agreement": {
+          "wordNamed": {
+            "agree": 6491,
+            "total": 6548,
+            "share": 0.9913
+          },
+          "wordAll": {
+            "agree": 6491,
+            "total": 6549,
+            "share": 0.9911
+          },
+          "timeNamed": {
+            "agree": 8038,
+            "total": 8376,
+            "share": 0.9596
+          },
+          "timeTurnNamed": {
+            "agree": 325,
+            "total": 437,
+            "share": 0.7437
+          },
+          "turnNamed": {
+            "agree": 302,
+            "total": 321,
+            "share": 0.9408
+          },
+          "turnAll": {
+            "agree": 302,
+            "total": 322,
+            "share": 0.9379
+          }
+        },
+        "speakerN": {
+          "turns": 3,
+          "words": 4,
+          "labels": 1
+        },
+        "lost": {
+          "runs": {
+            "words": 56,
+            "spans": 4
+          },
+          "sentences": {
+            "count": 4,
+            "words": 36
+          }
+        },
+        "fillers": {
+          "dropped": 36,
+          "contradicted": 1,
+          "kept": 6
+        },
+        "drops": {
+          "soft_phrase_unsupported": 24,
+          "hard_phrase_or_sound_tag": 42,
+          "low_logprob_low_support": 15,
+          "no_acoustic_support": 8,
+          "filler_without_caption": 36
+        },
+        "requests": 18
+      }
+    },
+    "mufjkxyi-xqs3t8": {
+      "commit": "76b889a",
+      "dirty": true,
+      "recordedAt": "2026-09-24T17:39:04.445Z",
+      "metrics": {
+        "turns": 165,
+        "words": {
+          "ours": 2263,
+          "reference": 2133,
+          "captions": 2168
+        },
+        "wer": {
+          "ref": 2133,
+          "hyp": 2263,
+          "hits": 1682,
+          "sub": 290,
+          "del": 161,
+          "ins": 291,
+          "wer": 0.3479
+        },
+        "werInOrder": {
+          "ref": 2133,
+          "hyp": 2263,
+          "hits": 1840,
+          "sub": 161,
+          "del": 132,
+          "ins": 262,
+          "wer": 0.2602
+        },
+        "captionsWer": 0.3272,
+        "offset": {
+          "sec": 1.577,
+          "anchors": 748
+        },
+        "agreement": {
+          "wordNamed": {
+            "agree": 1662,
+            "total": 1677,
+            "share": 0.9911
+          },
+          "wordAll": {
+            "agree": 1662,
+            "total": 1682,
+            "share": 0.9881
+          },
+          "timeNamed": {
+            "agree": 2079,
+            "total": 2174,
+            "share": 0.9563
+          },
+          "timeTurnNamed": {
+            "agree": 106,
+            "total": 140,
+            "share": 0.7571
+          },
+          "turnNamed": {
+            "agree": 103,
+            "total": 108,
+            "share": 0.9537
+          },
+          "turnAll": {
+            "agree": 103,
+            "total": 111,
+            "share": 0.9279
+          }
+        },
+        "speakerN": {
+          "turns": 9,
+          "words": 22,
+          "labels": 3
+        },
+        "lost": {
+          "runs": {
+            "words": 90,
+            "spans": 7
+          },
+          "sentences": {
+            "count": 7,
+            "words": 119
+          }
+        },
+        "fillers": {
+          "dropped": 47,
+          "contradicted": 0,
+          "kept": 4
+        },
+        "drops": {
+          "hard_phrase_or_sound_tag": 47,
+          "soft_phrase_unsupported": 15,
+          "low_logprob_low_support": 7,
+          "no_acoustic_support": 2,
+          "filler_without_caption": 47
+        },
+        "requests": 9
+      }
+    }
+  }
+}

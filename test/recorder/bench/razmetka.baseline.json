@@ -1,0 +1,199 @@
+{
+  "schema": "gmc2-bench-baseline@1",
+  "fixture": "muf8t6af-o7re18",
+  "note": "Aggregates only; the full metrics with names live in the fixture's baseline/ (not rewritten by --repo-only). Written by bench/score.ts --write-baseline.",
+  "variants": {
+    "repaired": {
+      "commit": "76b889a",
+      "dirty": true,
+      "recordedAt": "2026-09-24T17:39:16.475Z",
+      "metrics": {
+        "turns": 297,
+        "words": {
+          "ours": 6648,
+          "reference": 6412,
+          "captions": 6371
+        },
+        "wer": {
+          "ref": 6412,
+          "hyp": 6648,
+          "hits": 5502,
+          "sub": 664,
+          "del": 246,
+          "ins": 482,
+          "wer": 0.2171
+        },
+        "werInOrder": {
+          "ref": 6412,
+          "hyp": 6648,
+          "hits": 5913,
+          "sub": 294,
+          "del": 205,
+          "ins": 441,
+          "wer": 0.1466
+        },
+        "captionsWer": 0.2177,
+        "offset": {
+          "sec": 1.197,
+          "anchors": 2701
+        },
+        "agreement": {
+          "wordNamed": {
+            "agree": 5466,
+            "total": 5502,
+            "share": 0.9935
+          },
+          "wordAll": {
+            "agree": 5466,
+            "total": 5502,
+            "share": 0.9935
+          },
+          "timeNamed": {
+            "agree": 6487,
+            "total": 6634,
+            "share": 0.9778
+          },
+          "timeTurnNamed": {
+            "agree": 242,
+            "total": 289,
+            "share": 0.8374
+          },
+          "turnNamed": {
+            "agree": 223,
+            "total": 234,
+            "share": 0.953
+          },
+          "turnAll": {
+            "agree": 223,
+            "total": 234,
+            "share": 0.953
+          }
+        },
+        "speakerN": {
+          "turns": 4,
+          "words": 9,
+          "labels": 2
+        },
+        "lost": {
+          "runs": {
+            "words": 96,
+            "spans": 4
+          },
+          "sentences": {
+            "count": 7,
+            "words": 82
+          }
+        },
+        "fillers": {
+          "dropped": 57,
+          "contradicted": 0,
+          "kept": 3
+        },
+        "drops": {
+          "hard_phrase_or_sound_tag": 37,
+          "soft_phrase_unsupported": 35,
+          "low_logprob_low_support": 6,
+          "no_acoustic_support": 2,
+          "filler_without_caption": 57
+        },
+        "requests": 15
+      }
+    },
+    "original": {
+      "commit": "36349a5",
+      "dirty": false,
+      "recordedAt": "2026-09-29T09:37:34.105Z",
+      "metrics": {
+        "turns": 286,
+        "words": {
+          "ours": 6648,
+          "reference": 6412,
+          "captions": 6371
+        },
+        "wer": {
+          "ref": 6412,
+          "hyp": 6648,
+          "hits": 5496,
+          "sub": 671,
+          "del": 245,
+          "ins": 481,
+          "wer": 0.2179
+        },
+        "werInOrder": {
+          "ref": 6412,
+          "hyp": 6648,
+          "hits": 5914,
+          "sub": 293,
+          "del": 205,
+          "ins": 441,
+          "wer": 0.1464
+        },
+        "captionsWer": 0.2177,
+        "offset": {
+          "sec": 1.2,
+          "anchors": 2698
+        },
+        "agreement": {
+          "wordNamed": {
+            "agree": 2658,
+            "total": 2685,
+            "share": 0.9899
+          },
+          "wordAll": {
+            "agree": 2658,
+            "total": 5496,
+            "share": 0.4836
+          },
+          "timeNamed": {
+            "agree": 3243,
+            "total": 3322,
+            "share": 0.9762
+          },
+          "timeTurnNamed": {
+            "agree": 127,
+            "total": 149,
+            "share": 0.8523
+          },
+          "turnNamed": {
+            "agree": 115,
+            "total": 122,
+            "share": 0.9426
+          },
+          "turnAll": {
+            "agree": 115,
+            "total": 228,
+            "share": 0.5044
+          }
+        },
+        "speakerN": {
+          "turns": 133,
+          "words": 3321,
+          "labels": 3
+        },
+        "lost": {
+          "runs": {
+            "words": 96,
+            "spans": 4
+          },
+          "sentences": {
+            "count": 7,
+            "words": 82
+          }
+        },
+        "fillers": {
+          "dropped": 57,
+          "contradicted": 0,
+          "kept": 3
+        },
+        "drops": {
+          "hard_phrase_or_sound_tag": 37,
+          "soft_phrase_unsupported": 35,
+          "low_logprob_low_support": 6,
+          "no_acoustic_support": 2,
+          "filler_without_caption": 57
+        },
+        "requests": 15
+      }
+    }
+  }
+}

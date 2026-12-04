@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Meet Assistant",
+  "version": "0.9.11",
+  "version_name": "0.9.11",
+  "description": "Records the Google Meet calls you join and turns them into searchable transcripts and notes on your computer.",
+  "minimum_chrome_version": "121",
+  "permissions": ["alarms", "notifications", "scripting", "storage"],
+  "host_permissions": ["__SERVICE_ORIGIN__/*", "https://meet.google.com/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "js": ["main.js"]
+    },
+    {
+      "matches": ["https://meet.google.com/*"],
+      "world": "ISOLATED",
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "js": ["isolated.js"]
+    }
+  ],
+  "background": { "service_worker": "worker.js" },
+  "icons": { "16": "img/icon-16.png", "32": "img/icon-32.png", "48": "img/icon-48.png", "128": "img/icon-128.png" },
+  "action": {
+    "default_title": "Meet Assistant",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "img/icon-16.png", "32": "img/icon-32.png", "48": "img/icon-48.png", "128": "img/icon-128.png" }
+  }
+}

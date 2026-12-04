@@ -1,0 +1,203 @@
+/* Meet Assistant UI: tokens, fonts and the few components the popup and the meetings page share.
+   Palette of mint #4DE3B6, marker yellow #FFE253 and ink navy #2E3255 on cream paper. Each colour has one
+   job: mint = brand and "on", orange = recording right now, yellow = search matches, coral = something failed.
+   Shapes: containers 24px, rows 16px, everything interactive is a pill. */
+
+@font-face { font-family: "Unbounded"; src: url("fonts/unbounded-cyrillic.woff2") format("woff2"); font-weight: 200 900; font-display: swap; unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+@font-face { font-family: "Unbounded"; src: url("fonts/unbounded-latin.woff2") format("woff2"); font-weight: 200 900; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: "Rounded"; src: url("fonts/mplus-400-cyrillic.woff2") format("woff2"); font-weight: 400; font-display: swap; unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+@font-face { font-family: "Rounded"; src: url("fonts/mplus-400-latin.woff2") format("woff2"); font-weight: 400; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: "Rounded"; src: url("fonts/mplus-500-cyrillic.woff2") format("woff2"); font-weight: 500; font-display: swap; unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+@font-face { font-family: "Rounded"; src: url("fonts/mplus-500-latin.woff2") format("woff2"); font-weight: 500; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: "Rounded"; src: url("fonts/mplus-700-cyrillic.woff2") format("woff2"); font-weight: 700; font-display: swap; unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+@font-face { font-family: "Rounded"; src: url("fonts/mplus-700-latin.woff2") format("woff2"); font-weight: 700; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: "Rounded"; src: url("fonts/mplus-800-cyrillic.woff2") format("woff2"); font-weight: 800; font-display: swap; unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+@font-face { font-family: "Rounded"; src: url("fonts/mplus-800-latin.woff2") format("woff2"); font-weight: 800; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+
+:root {
+  color-scheme: light dark;
+  --paper: #fbf9f2;
+  --surface: #ffffff;
+  --sunken: #f3f1e8;
+  --line: #e8e5da;
+  --ink: #2e3255;
+  --muted: #5f6488;
+  --mint: #4de3b6;
+  --mint-press: #36cfa1;
+  --mint-soft: #d5f7eb;
+  --mint-ink: #0c6a50;
+  --marker: #ffe253;
+  --marker-soft: #fff4bf;
+  --marker-ink: #6a5400;
+  --live: #d9530f;
+  --live-dot: #ff7a3d;
+  --live-ink: #b8430a; /* small text on an orange tint; --live is for the large timer */
+  --danger: #b4322b;
+  --danger-soft: #fde4e0;
+  --tint-1: #d5f7eb;
+  --tint-2: #fff1b3;
+  --tint-3: #ffe0cf;
+  --tint-4: #e3e5f5;
+  --shadow: 0 1px 2px rgb(46 50 85 / 0.06), 0 8px 24px rgb(46 50 85 / 0.08);
+  --focus: 0 0 0 3px var(--paper), 0 0 0 5px var(--mint-press);
+  --r-card: 24px;
+  --r-row: 16px;
+  --display: "Unbounded", "Rounded", system-ui, sans-serif;
+  --body: "Rounded", system-ui, sans-serif;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #1c1f3b;
+    --surface: #252949;
+    --sunken: #20243f;
+    --line: #353a60;
+    --ink: #f0f1fa;
+    --muted: #a8acd0;
+    --mint-soft: #1d4a47;
+    --mint-ink: #86f0cf;
+    --marker-soft: #4a4222;
+    --marker-ink: #ffe98a;
+    --live: #ff9a62;
+    --live-ink: #ffab7d;
+    --danger: #ff9b8f;
+    --danger-soft: #4a2533;
+    --tint-1: #1d4a47;
+    --tint-2: #4a4222;
+    --tint-3: #4d3024;
+    --tint-4: #33385f;
+    --shadow: 0 1px 2px rgb(0 0 0 / 0.25), 0 8px 24px rgb(0 0 0 / 0.25);
+  }
+}
+
+* { box-sizing: border-box; }
+html { background: var(--paper); }
+body {
+  margin: 0;
+  color: var(--ink);
+  background: var(--paper);
+  font: 500 14px/1.45 var(--body);
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, h3, p { margin: 0; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus { outline: none; }
+:focus-visible { box-shadow: var(--focus); }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.icon { width: 1.15em; height: 1.15em; flex: none; display: inline-block; vertical-align: -0.2em; }
+.icon svg { width: 100%; height: 100%; display: block; }
+
+/* Buttons: primary mint, quiet outline, bare link. All pills, all one line. */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 40px; padding: 0 18px;
+  border-radius: 999px; border: 2px solid transparent;
+  font-weight: 700; white-space: nowrap;
+  transition: transform 0.15s var(--ease), background-color 0.15s var(--ease);
+}
+.btn:active { transform: translateY(1px) scale(0.98); }
+.btn-primary { background: var(--mint); color: #173d31; }
+.btn-primary:hover { background: var(--mint-press); }
+.btn-outline { background: transparent; border-color: var(--ink); }
+.btn-outline:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); }
+.btn-danger { background: var(--danger); color: var(--paper); }
+.btn-danger:hover { background: color-mix(in srgb, var(--danger) 86%, var(--ink)); }
+.btn[disabled] { opacity: 0.55; cursor: default; transform: none; }
+.link {
+  border: 0; background: none; padding: 4px 2px; border-radius: 8px;
+  color: var(--muted); font-weight: 700;
+}
+.link:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+/* An action inside a sentence (chrome://extensions, which pages cannot link to; "Check now" after a note): a button that
+   reads as a link. While its request runs it reads as the sentence's last words, inert. */
+.inline-link {
+  display: inline; padding: 0; border: 0; border-radius: 4px; background: none;
+  font: inherit; color: inherit; text-decoration: underline; text-underline-offset: 2px;
+}
+.inline-link:hover { text-decoration-thickness: 2px; }
+.inline-link[aria-disabled="true"] { text-decoration: none; cursor: default; opacity: 0.7; }
+.icon-btn {
+  width: 34px; height: 34px; display: inline-grid; place-items: center;
+  border: 0; border-radius: 999px; background: transparent; color: var(--muted);
+}
+.icon-btn:hover { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); }
+
+/* The running version, quiet at the end of the brand row: users check it to see an update arrived. When a newer
+   release is out it becomes the one place to take it: a small mint pill, then a quiet label while it comes in. */
+.version-slot { margin-left: auto; display: inline-flex; align-items: center; min-width: 0; }
+.version { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: default; }
+.version .icon { width: 13px; height: 13px; }
+.update-btn {
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; border: 0; border-radius: 999px;
+  background: var(--mint-soft); color: var(--mint-ink); font-size: 12px; font-weight: 700; white-space: nowrap;
+  font-variant-numeric: tabular-nums; transition: transform 0.15s var(--ease), background-color 0.15s var(--ease);
+}
+.update-btn .icon { width: 13px; height: 13px; }
+.update-btn:hover { background: color-mix(in srgb, var(--mint) 45%, var(--mint-soft)); }
+.update-btn:active { transform: translateY(1px) scale(0.98); }
+/* A step it waits on, or an update for the terminal: the same button, quiet and inert, so the focus stays put. */
+.update-btn.is-quiet { padding: 0 2px; background: transparent; color: var(--muted); cursor: default; }
+.update-btn.is-quiet:active { transform: none; }
+
+/* Status chips carry state, so each state has its own colour and icon. */
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  height: 28px; padding: 0 12px; border-radius: 999px;
+  font-size: 12.5px; font-weight: 700; white-space: nowrap;
+}
+.chip .icon { width: 14px; height: 14px; }
+.chip-ready { background: var(--mint-soft); color: var(--mint-ink); }
+.chip-processing, .chip-retrying { background: var(--marker-soft); color: var(--marker-ink); }
+.chip-recording { background: color-mix(in srgb, var(--live-dot) 16%, var(--surface)); color: var(--live-ink); }
+.chip-failed { background: var(--danger-soft); color: var(--danger); }
+.chip-empty { background: var(--sunken); color: var(--muted); }
+.spin { animation: spin 1.1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* A call held in another language than the default: the language's own name, small and quiet, after the call's time. */
+.lang-tag {
+  display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 999px;
+  background: var(--sunken); color: var(--muted); font-size: 0.85em; font-weight: 700; line-height: 1.5; vertical-align: 1px;
+}
+.item[aria-current="true"] .lang-tag { background: var(--surface); }
+
+.avatar {
+  width: 28px; height: 28px; border-radius: 999px; flex: none;
+  display: inline-grid; place-items: center;
+  font: 700 12px/1 var(--display); color: var(--ink);
+  box-shadow: 0 0 0 2px var(--paper);
+}
+.tint-1 { background: var(--tint-1); } .tint-2 { background: var(--tint-2); }
+.tint-3 { background: var(--tint-3); } .tint-4 { background: var(--tint-4); }
+
+/* A switch that is a real checkbox. */
+.switch {
+  appearance: none; margin: 0; flex: none; position: relative;
+  width: 48px; height: 28px; border-radius: 999px; background: var(--line); cursor: pointer;
+  transition: background-color 0.2s var(--ease);
+}
+.switch::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 999px;
+  background: var(--surface); box-shadow: 0 1px 3px rgb(46 50 85 / 0.25);
+  transition: transform 0.25s var(--ease);
+}
+.switch:checked { background: var(--mint); }
+.switch:checked::after { transform: translateX(20px); background: #fff; }
+
+.skeleton { position: relative; overflow: hidden; background: var(--sunken); border-radius: 10px; }
+.skeleton::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--surface) 70%, transparent), transparent);
+  transform: translateX(-100%); animation: shimmer 1.4s var(--ease) infinite;
+}
+@keyframes shimmer { to { transform: translateX(100%); } }
+
+mark { background: linear-gradient(transparent 12%, var(--marker) 12%, var(--marker) 88%, transparent 88%); color: #2e3255; border-radius: 3px; padding: 0 1px; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+[hidden] { display: none !important; }
