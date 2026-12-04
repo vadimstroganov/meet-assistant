@@ -47,7 +47,7 @@ var __export = (target, all) => {
 var __esm = (fn, res) => () => (fn && (res = fn(fn = 0)), res);
 
 // src/recorder/wire-contract.ts
-var SERVICE_PROOF_SALT = "gmc2:", serviceProofInput = (nonce) => `${SERVICE_PROOF_SALT}${nonce}`, LINK_SECRET_SUFFIX = ":link", linkSecretInput = (secret) => `${secret}${LINK_SECRET_SUFFIX}`, NONCE_PATTERN, META_HEADER = "x-gmc-meta", BUILD_HEADER = "x-ma-build", ROUTES, CALL_ROUTE, MANIFEST_ORIGIN_PLACEHOLDER = "__SERVICE_ORIGIN__";
+var SERVICE_PROOF_SALT = "gmc2:", serviceProofInput = (nonce) => `${SERVICE_PROOF_SALT}${nonce}`, LINK_SECRET_SUFFIX = ":link", linkSecretInput = (secret) => `${secret}${LINK_SECRET_SUFFIX}`, NONCE_PATTERN, META_HEADER = "x-gmc-meta", BUILD_HEADER = "x-ma-build", ROUTES, RECORDING_ID_FILE = "recording-id.json", GROUP_BOUNDARY = "group-boundary.json", PENDING_TITLE = "rename-pending.json", DELETION_JOURNAL = "delete.json", GUARDED_PREFIX = "/v2/guarded/", V2_PREFIX = "/v2/", unguardedRoute = (path) => V2_PREFIX + path.slice(GUARDED_PREFIX.length), CALL_ROUTE, MANIFEST_ORIGIN_PLACEHOLDER = "__SERVICE_ORIGIN__";
 var init_wire_contract = __esm(() => {
   NONCE_PATTERN = /^[0-9a-f-]{16,64}$/;
   ROUTES = {
@@ -63,7 +63,9 @@ var init_wire_contract = __esm(() => {
     aiResume: "/v2/ai/resume",
     sttRetry: "/v2/stt/retry",
     configReload: "/v2/config/reload",
-    storeRetry: "/v2/store/retry"
+    storeRetry: "/v2/store/retry",
+    callGroup: "/v2/group",
+    callNotes: "/v2/notes"
   };
   CALL_ROUTE = /^\/v2\/calls\/([^/]+)(?:\/(markdown|title))?$/;
 });
@@ -104,18 +106,41 @@ function callTitle(value) {
 function callLanguage(value) {
   return LANGUAGES.find((l) => l.code === value)?.code ?? null;
 }
-function speakerBlocks(turns) {
+function validMembershipGuard(value) {
+  if (typeof value !== "object" || value === null)
+    return false;
+  const { count, digest } = value;
+  return typeof count === "number" && Number.isSafeInteger(count) && count > 0 && typeof digest === "string" && /^[a-f0-9]{64}$/u.test(digest);
+}
+function speakerBlocks(turns, breaks = []) {
   const out = [];
+  let boundary = 0;
   for (const turn of turns) {
+    const afterBreak = boundary < breaks.length && breaks[boundary].at <= turn.startTime;
+    while (boundary < breaks.length && breaks[boundary].at <= turn.startTime)
+      boundary++;
     const kind = chatKind(turn.via);
     const last = out.at(-1);
-    if (last && kind === null && last.kind === null && last.speakerName === turn.speakerName && turn.startTime - last.endTime <= BLOCK_PAUSE_S) {
+    if (!afterBreak && last && kind === null && last.kind === null && last.speakerName === turn.speakerName && turn.startTime - last.endTime <= BLOCK_PAUSE_S) {
       last.turns.push(turn);
       last.endTime = Math.max(last.endTime, turn.endTime);
     } else
       out.push({ speakerName: turn.speakerName, startTime: turn.startTime, endTime: turn.endTime, kind, turns: [turn] });
   }
   return out;
+}
+function rejoinLabel(gap) {
+  if (gap <= 0)
+    return "Rejoined";
+  if (gap < 1)
+    return "Rejoined in under 1 sec";
+  if (gap < 60)
+    return `Rejoined after ${Math.floor(gap)} sec`;
+  const minutes = Math.floor(gap / 60);
+  if (minutes < 60)
+    return `Rejoined after ${minutes} min`;
+  const hours = `${Math.floor(minutes / 60)} hr`;
+  return `Rejoined after ${hours}${minutes % 60 ? ` ${minutes % 60} min` : ""}`;
 }
 var CALL_ID, TITLE_MAX = 200, LANGUAGES, DEFAULT_LANGUAGE = "ru", EMPTY_NOTES, BLOCK_PAUSE_S = 30;
 var init_shared = __esm(() => {
@@ -510,6 +535,7 @@ var init_config = __esm(() => {
     k("deepinfra_api_key", "deepinfraApiKey", "string", "live", { secret: true }),
     k("stt_api_key", "sttApiKey", "string", "live", { secret: true }),
     k("audio_retention_days", "audioRetentionDays", "number", "live", { min: 0 }),
+    k("merge_gap_minutes", "mergeGapMinutes", "integer", "live", { min: 0 }),
     k("port", "port", "integer", "extension", { min: 1, max: 65535 }),
     k("extension_dir", "extensionDir", "path", "extension"),
     k("extension_key", "extensionKey", "boolean", "extension"),
@@ -599,7 +625,8 @@ var init_config = __esm(() => {
     autoUpdate: true,
     autoUpdateDelayHours: 12,
     updateToken: null,
-    audioRetentionDays: 3
+    audioRetentionDays: 3,
+    mergeGapMinutes: 20
   };
   ConfigError = class ConfigError extends Error {
   };
@@ -1673,6 +1700,1738 @@ var init_attribution = __esm(() => {
   SHORTER_SHARE = 1 / 3;
 });
 
+// src/core/vectors.ts
+function normalize3(v) {
+  let s = 0;
+  for (let i = 0;i < v.length; i++)
+    s += v[i] * v[i];
+  const inv = s > 0 ? 1 / Math.sqrt(s) : 0;
+  const out = new Float32Array(v.length);
+  for (let i = 0;i < v.length; i++)
+    out[i] = v[i] * inv;
+  return out;
+}
+function dot(a, b) {
+  let s = 0;
+  const n = Math.min(a.length, b.length);
+  for (let i = 0;i < n; i++)
+    s += a[i] * b[i];
+  return s;
+}
+function toBlob(v) {
+  return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+}
+function fromBlob(b, dim) {
+  const copy = Uint8Array.from(b);
+  return new Float32Array(copy.buffer, 0, dim);
+}
+function splitSentence(s, maxChars) {
+  const base = { idx: s.idx, speaker_id: s.speaker_id, speaker_name: s.speaker_name, start_time: s.start_time, end_time: s.end_time, sentiment: s.sentiment, kind: s.kind };
+  if (s.text.length <= maxChars)
+    return [{ ...base, text: s.text }];
+  const parts = s.text.split(/(?<=[.!?])\s+/);
+  const pieces = [];
+  let buf = "";
+  for (const p of parts) {
+    if (buf && buf.length + 1 + p.length > maxChars) {
+      pieces.push({ ...base, text: buf });
+      buf = p;
+    } else
+      buf = buf ? buf + " " + p : p;
+  }
+  if (buf)
+    pieces.push({ ...base, text: buf });
+  return pieces;
+}
+function buildChunks(sentences, opts = {}) {
+  const maxChars = opts.maxChars ?? 500;
+  const overlap2 = opts.overlapChars ?? 100;
+  const pieces = [];
+  for (const s of sentences)
+    pieces.push(...splitSentence(s, maxChars));
+  const out = [];
+  let i = 0;
+  while (i < pieces.length) {
+    let j = i, len = 0;
+    while (j < pieces.length) {
+      const add = pieces[j].text.length + 1;
+      if (len > 0 && len + add > maxChars)
+        break;
+      len += add;
+      j++;
+    }
+    const win = pieces.slice(i, j);
+    const turns = groupIntoTurns(win);
+    out.push({
+      idx_from: win[0].idx,
+      idx_to: win[win.length - 1].idx,
+      start_time: win[0].start_time,
+      end_time: win[win.length - 1].end_time,
+      text: turns.map((t) => turnLine(t.speaker_name, t.kind, t.text)).join(`
+`)
+    });
+    if (j >= pieces.length)
+      break;
+    let back = 0, k2 = j;
+    while (k2 > i + 1 && back < overlap2) {
+      back += pieces[k2 - 1].text.length;
+      k2--;
+    }
+    i = Math.max(k2, i + 1);
+  }
+  return out;
+}
+function buildSummaryBullets(overview, shortSummary) {
+  const out = [];
+  for (const line of (overview ?? "").split(`
+`)) {
+    const m = line.match(/^\s*[-*\u2022]\s+(.*)$/);
+    if (!m)
+      continue;
+    const text = m[1].replace(/\*\*/g, "").replace(/:\s*/, ": ").trim();
+    if (text)
+      out.push(text);
+  }
+  const short = (shortSummary ?? "").trim();
+  if (short)
+    out.push(short);
+  return out;
+}
+function writeEmbedMeta(db, model, dim, provider = null) {
+  db.prepare("INSERT INTO embed_meta(id, model, dim, provider) VALUES (1,$m,$d,$p) ON CONFLICT(id) DO UPDATE SET model=$m, dim=$d, provider=$p").run({ $m: model, $d: dim, $p: provider });
+}
+function readEmbedMeta(db) {
+  return db.query("SELECT model, dim, provider FROM embed_meta WHERE id=1").get() ?? null;
+}
+function metaMatchesEmbedder(meta, embedder) {
+  if (!meta)
+    return false;
+  if (meta.model !== embedder.model || meta.dim !== embedder.dim)
+    return false;
+  return meta.provider === null || embedder.provider === undefined || meta.provider === embedder.provider;
+}
+function readVecVersion(db) {
+  const r = db.query("SELECT vec_version FROM embed_meta WHERE id=1").get();
+  return r?.vec_version ?? 0;
+}
+function bumpVecVersion(db) {
+  db.exec("INSERT INTO embed_meta(id, vec_version) VALUES (1,1) ON CONFLICT(id) DO UPDATE SET vec_version = vec_version + 1");
+}
+function saveSummaryVector(db, callId, vec) {
+  db.prepare("INSERT INTO summary_vectors(call_id, embedding) VALUES ($c,$e) ON CONFLICT(call_id) DO UPDATE SET embedding=$e").run({ $c: callId, $e: toBlob(vec) });
+  bumpVecVersion(db);
+}
+function saveHeadlineVector(db, callId, vec) {
+  db.prepare("INSERT INTO headline_vectors(call_id, embedding) VALUES ($c,$e) ON CONFLICT(call_id) DO UPDATE SET embedding=$e").run({ $c: callId, $e: toBlob(vec) });
+  bumpVecVersion(db);
+}
+function deleteHeadlineVector(db, callId) {
+  db.prepare("DELETE FROM headline_vectors WHERE call_id = ?").run(callId);
+  bumpVecVersion(db);
+}
+function saveSummaryBullets(db, callId, vecs) {
+  db.prepare("DELETE FROM summary_bullets WHERE call_id = ?").run(callId);
+  const ins = db.prepare("INSERT INTO summary_bullets(call_id, ord, embedding) VALUES ($c,$o,$e)");
+  vecs.forEach((v, ord) => ins.run({ $c: callId, $o: ord, $e: toBlob(v) }));
+  bumpVecVersion(db);
+}
+function deleteSummaryBullets(db, callId) {
+  db.prepare("DELETE FROM summary_bullets WHERE call_id = ?").run(callId);
+  bumpVecVersion(db);
+}
+function contentHash(transcript, summary, title = "") {
+  return String(Bun.hash([INDEX_SCHEME, title, transcript, summary].join(" ")));
+}
+function deleteSummaryVector(db, callId) {
+  db.prepare("DELETE FROM summary_vectors WHERE call_id = ?").run(callId);
+  bumpVecVersion(db);
+}
+function saveChunkVectors(db, callId, specs, vecs) {
+  db.prepare("DELETE FROM chunks WHERE call_id = ?").run(callId);
+  const ins = db.prepare("INSERT INTO chunks(call_id, idx_from, idx_to, start_time, end_time, embedding) VALUES ($c,$f,$t,$s,$e,$v)");
+  for (let i = 0;i < specs.length; i++) {
+    const s = specs[i];
+    ins.run({ $c: callId, $f: s.idx_from, $t: s.idx_to, $s: s.start_time, $e: s.end_time, $v: toBlob(vecs[i]) });
+  }
+  bumpVecVersion(db);
+}
+function loadMatrix(db, dim) {
+  const cached = matrixCache.get(db);
+  const version = readVecVersion(db);
+  if (cached && cached.version === version)
+    return cached;
+  const decode = (rows) => rows.map((r) => ({ call_id: r.call_id, vec: FLOATS(r.embedding, dim) })).filter((r) => r.vec != null);
+  const summaries = [
+    ...decode(db.query("SELECT call_id, embedding FROM summary_vectors").all()),
+    ...decode(db.query("SELECT call_id, embedding FROM summary_bullets").all())
+  ];
+  const headlines = decode(db.query("SELECT call_id, embedding FROM headline_vectors").all());
+  const chunks = db.query("SELECT call_id, idx_from, idx_to, start_time, end_time, embedding FROM chunks").all().map((r) => ({ call_id: r.call_id, idx_from: r.idx_from, idx_to: r.idx_to, start_time: r.start_time, end_time: r.end_time, vec: FLOATS(r.embedding, dim) })).filter((r) => r.vec != null);
+  const m = { version, summaries, chunks, headlines };
+  matrixCache.set(db, m);
+  return m;
+}
+function searchVectors(db, q, dim, opts = {}) {
+  const chunksPerCall = opts.chunksPerCall ?? 3;
+  const speakerClause = opts.speaker ? "AND EXISTS (SELECT 1 FROM sentences s WHERE s.call_id = c.id AND s.speaker_name = $speaker)" : "";
+  const participantClause = opts.participant ? `AND EXISTS (
+        SELECT 1 FROM participants p WHERE p.call_id = c.id
+          AND (lower(p.name) LIKE '%' || lower($participant) || '%'
+            OR lower(p.email) LIKE '%' || lower($participant) || '%'))` : "";
+  const eligible = new Set(db.query(`SELECT c.id AS id FROM calls c
+     WHERE ($since IS NULL OR c.meeting_date >= $since)
+       AND ($until IS NULL OR date(c.meeting_date) <= date($until)) ${speakerClause} ${participantClause}
+       ${opts.includeHidden ? "" : "AND coalesce(c.hidden, 0) = 0"}`).all({ $since: opts.since ?? null, $until: opts.until ?? null, $speaker: opts.speaker ?? null, $participant: opts.participant ?? null }).map((r) => r.id));
+  const m = loadMatrix(db, dim);
+  const summaryBest = new Map;
+  const headlineBest = new Map;
+  const bump = (map, id, sc) => {
+    const p = map.get(id);
+    if (p == null || sc > p)
+      map.set(id, sc);
+  };
+  for (const r of m.summaries)
+    if (eligible.has(r.call_id))
+      bump(summaryBest, r.call_id, dot(q, r.vec));
+  for (const r of m.headlines)
+    if (eligible.has(r.call_id))
+      bump(headlineBest, r.call_id, dot(q, r.vec));
+  const byCall = new Map;
+  const chunkBest = new Map;
+  for (const r of m.chunks) {
+    if (!eligible.has(r.call_id))
+      continue;
+    const score = dot(q, r.vec);
+    bump(chunkBest, r.call_id, score);
+    (byCall.get(r.call_id) ?? byCall.set(r.call_id, []).get(r.call_id)).push({ call_id: r.call_id, idx_from: r.idx_from, idx_to: r.idx_to, start_time: r.start_time, end_time: r.end_time, score });
+  }
+  const chunkHitsByCall = new Map;
+  for (const [id, hits] of byCall) {
+    hits.sort((a, b) => b.score - a.score);
+    chunkHitsByCall.set(id, hits.slice(0, chunksPerCall));
+  }
+  const contentScoreByCall = new Map;
+  const bestScoreByCall = new Map;
+  for (const id of new Set([...summaryBest.keys(), ...chunkBest.keys(), ...headlineBest.keys()])) {
+    const content = Math.max(summaryBest.get(id) ?? -Infinity, chunkBest.get(id) ?? -Infinity);
+    if (content > -Infinity)
+      contentScoreByCall.set(id, content);
+    bestScoreByCall.set(id, Math.max(content, headlineBest.get(id) ?? -Infinity));
+  }
+  const rankBy = (map) => [...map.entries()].sort((a, b) => b[1] - a[1]).map((e) => e[0]);
+  return {
+    callRankSummary: rankBy(summaryBest),
+    callRankChunk: rankBy(chunkBest),
+    callRankHeadline: rankBy(headlineBest),
+    chunkHitsByCall,
+    contentScoreByCall,
+    headlineScoreByCall: headlineBest,
+    bestScoreByCall
+  };
+}
+function evictQueryCache(db, cap = QUERY_CACHE_CAP) {
+  const n = db.query("SELECT count(*) c FROM query_cache").get().c;
+  if (n > cap)
+    db.prepare("DELETE FROM query_cache WHERE rowid IN (SELECT rowid FROM query_cache ORDER BY rowid LIMIT $k)").run({ $k: n - cap });
+}
+function embedIdentity(embedder) {
+  return `${embedder.provider ?? ""}|${embedder.model}|${embedder.dim}`;
+}
+async function getQueryEmbedding(db, embedder, query, opts = {}) {
+  const key = embedIdentity(embedder);
+  const cached = db.query("SELECT embedding FROM query_cache WHERE query=$q AND model=$m").get({ $q: query, $m: key });
+  if (cached && cached.embedding.byteLength === embedder.dim * 4)
+    return fromBlob(cached.embedding, embedder.dim);
+  const [vec] = await embedder.embed([query], "query", opts);
+  db.prepare("INSERT OR REPLACE INTO query_cache(query, model, embedding) VALUES ($q,$m,$e)").run({ $q: query, $m: key, $e: toBlob(vec) });
+  evictQueryCache(db);
+  return vec;
+}
+var INDEX_SCHEME = "v2-chunks+bullets+headline", FLOATS = (b, dim) => b.byteLength === dim * 4 ? fromBlob(b, dim) : null, matrixCache, QUERY_CACHE_CAP = 2000;
+var init_vectors = __esm(() => {
+  init_queries();
+  matrixCache = new WeakMap;
+});
+
+// src/core/prompt.ts
+function languageName(language) {
+  const trimmed = language.trim();
+  const code = trimmed.toLowerCase().split(/[-_]/)[0] ?? "";
+  return LANGUAGE_NAMES[code] ?? trimmed;
+}
+function renderPromptTemplate(template, language) {
+  return template.replaceAll(OUTPUT_LANGUAGE_PLACEHOLDER, languageName(language));
+}
+var OUTPUT_LANGUAGE_PLACEHOLDER = "{{OUTPUT_LANGUAGE}}", UNASSIGNED_OWNER = "unassigned", LANGUAGE_NAMES;
+var init_prompt = __esm(() => {
+  LANGUAGE_NAMES = {
+    ar: "Arabic",
+    cs: "Czech",
+    de: "German",
+    en: "English",
+    es: "Spanish",
+    fr: "French",
+    he: "Hebrew",
+    hi: "Hindi",
+    it: "Italian",
+    ja: "Japanese",
+    ko: "Korean",
+    nl: "Dutch",
+    pl: "Polish",
+    pt: "Portuguese",
+    ro: "Romanian",
+    ru: "Russian",
+    sv: "Swedish",
+    tr: "Turkish",
+    uk: "Ukrainian",
+    zh: "Chinese"
+  };
+});
+
+// src/core/speakers.ts
+function placeholderSpeaker(n) {
+  return `Speaker ${n}`;
+}
+function isPlaceholderSpeaker(name) {
+  return typeof name === "string" && PLACEHOLDER.test(name);
+}
+function isPresentationSpeaker(name) {
+  return name === PRESENTATION_SPEAKER;
+}
+function placeholderSql(column) {
+  return `(${column} GLOB 'Speaker [0-9]*' AND substr(${column}, 9) NOT GLOB '*[^0-9]*')`;
+}
+function isPlaceholderOwner(owner) {
+  return typeof owner === "string" && (isPlaceholderSpeaker(owner.trim()) || isPresentationSpeaker(owner.trim()));
+}
+function taskOwner(owner) {
+  return typeof owner !== "string" || owner === "" || isPlaceholderOwner(owner) ? UNASSIGNED_OWNER : owner;
+}
+var PLACEHOLDER, PRESENTATION_SPEAKER = "Presentation", PLACEHOLDER_FILTER_NOTE, PLACEHOLDER_OWNER_NOTE;
+var init_speakers = __esm(() => {
+  init_prompt();
+  PLACEHOLDER = /^Speaker \d+$/u;
+  PLACEHOLDER_FILTER_NOTE = '"Speaker N" labels a voice the recorder could not name, numbered per call: it names nobody across calls, so it ' + "filters nothing; search by topic, title or participant instead";
+  PLACEHOLDER_OWNER_NOTE = '"Speaker N" labels a voice the recorder could not name, numbered per call: tasks such a voice took on are listed ' + `under owner "unassigned"; use get_call for one call's tasks`;
+});
+
+// src/core/queries.ts
+function visibleClause(includeHidden = false, alias = "c") {
+  return includeHidden ? "" : `AND coalesce(${alias}.hidden, 0) = 0`;
+}
+function toFtsQuery(input) {
+  return input.split(/[^\p{L}\p{N}]+/u).filter((t) => t.length > 0).map((t) => `"${t.replace(/"/g, '""')}"*`).join(" ");
+}
+function toTrigramQuery(input) {
+  return input.split(/[^\p{L}\p{N}]+/u).filter((t) => t.length >= 3).map((t) => `"${t.replace(/"/g, '""')}"`).join(" ");
+}
+function rrfMerge(lists, k2 = 60) {
+  const score = new Map;
+  for (const list of lists) {
+    list.forEach((id, i) => score.set(id, (score.get(id) ?? 0) + 1 / (k2 + i + 1)));
+  }
+  return score;
+}
+function pickPassageCenters(idxs, ctx, k2) {
+  const picked = [];
+  for (const i of idxs) {
+    if (picked.length >= k2)
+      break;
+    if (picked.some((p) => Math.abs(p - i) <= 2 * ctx))
+      continue;
+    picked.push(i);
+  }
+  return picked;
+}
+function buildPassagesForCall(db, callId, specs, ctx, k2) {
+  const ranges = specs.map((s) => ("center" in s) ? { from: s.center - ctx, to: s.center + ctx } : { from: s.idxFrom, to: s.idxTo });
+  if (!ranges.length)
+    return [];
+  const lo = Math.min(...ranges.map((r) => r.from)), hi = Math.max(...ranges.map((r) => r.to));
+  const rows = db.query(`SELECT idx, speaker_id, speaker_name, text, start_time, end_time, sentiment, kind FROM sentences
+     WHERE call_id=$id AND idx>=$lo AND idx<=$hi ORDER BY idx`).all({ $id: callId, $lo: lo, $hi: hi });
+  const out = [];
+  const used = [];
+  for (const r of ranges) {
+    if (used.some(([f, t]) => !(r.to < f || r.from > t)))
+      continue;
+    const win = rows.filter((s) => s.idx >= r.from && s.idx <= r.to);
+    if (!win.length)
+      continue;
+    used.push([win[0].idx, win[win.length - 1].idx]);
+    const turns = groupIntoTurns(win);
+    out.push({
+      source: "transcript",
+      idx_from: win[0].idx,
+      idx_to: win[win.length - 1].idx,
+      start_time: win[0].start_time,
+      end_time: win[win.length - 1].end_time,
+      speakers: [...new Set(win.map((s) => s.speaker_name).filter((x) => x != null))],
+      text: turns.map((t) => turnLine(t.speaker_name, t.kind, t.text)).join(`
+`)
+    });
+    if (out.length >= k2)
+      break;
+  }
+  return out;
+}
+async function searchCalls(db, opts, deps = {}) {
+  if (isPlaceholderSpeaker(opts.speaker))
+    return { hits: [], degraded: false, note: PLACEHOLDER_FILTER_NOTE, truncated: false };
+  const mode = opts.mode ?? "auto";
+  const limit = opts.limit ?? 20;
+  const ctx = opts.context ?? 2;
+  const K = 3;
+  const lists = [];
+  const meta = new Map;
+  const idxByCall = new Map;
+  const summaryByCall = new Map;
+  const matchedKind = new Map;
+  const mark = (id, kind) => (matchedKind.get(id) ?? matchedKind.set(id, new Set).get(id)).add(kind);
+  let lexicalRan = false;
+  const runLexical = () => {
+    lexicalRan = true;
+    const ftsMatch = toFtsQuery(opts.query);
+    const triMatch = toTrigramQuery(opts.query);
+    const sentenceQuery = (table, match) => db.query(`SELECT s.id AS sid, s.call_id AS call_id, c.title AS title, c.meeting_date AS meeting_date,
+                  c.summarized_at AS summarized_at, s.idx AS idx
+           FROM ${table} JOIN sentences s ON s.id = ${table}.rowid JOIN calls c ON c.id = s.call_id
+           WHERE ${table} MATCH $q
+             AND ($speaker IS NULL OR s.speaker_name = $speaker)
+             AND ($participant IS NULL OR EXISTS (
+               SELECT 1 FROM participants p WHERE p.call_id = c.id
+                 AND (lower(p.name) LIKE '%' || lower($participant) || '%'
+                   OR lower(p.email) LIKE '%' || lower($participant) || '%')
+             ))
+             AND ($since IS NULL OR c.meeting_date >= $since)
+             AND ($until IS NULL OR date(c.meeting_date) <= date($until))
+             ${visibleClause(opts.includeHidden)}
+           ORDER BY bm25(${table})`).all({ $q: match, $speaker: opts.speaker ?? null, $participant: opts.participant ?? null, $since: opts.since ?? null, $until: opts.until ?? null });
+    const ftsRows = ftsMatch ? sentenceQuery("sentences_fts", ftsMatch) : [];
+    const triRows = triMatch ? sentenceQuery("sentences_trigram", triMatch) : [];
+    const summaryRows = !opts.speaker && (ftsMatch || triMatch) ? db.query(`SELECT cf.call_id AS call_id, c.title AS title, c.meeting_date AS meeting_date, c.summarized_at AS summarized_at,
+                    snippet(calls_fts, 1, '[', ']', '\u2026', 16) AS snippet
+             FROM calls_fts cf JOIN calls c ON c.id = cf.call_id
+             WHERE calls_fts MATCH $q
+               AND ($participant IS NULL OR EXISTS (
+                 SELECT 1 FROM participants p WHERE p.call_id = c.id
+                   AND (lower(p.name) LIKE '%' || lower($participant) || '%'
+                     OR lower(p.email) LIKE '%' || lower($participant) || '%')
+               ))
+               AND ($since IS NULL OR c.meeting_date >= $since)
+               AND ($until IS NULL OR date(c.meeting_date) <= date($until))
+               ${visibleClause(opts.includeHidden)}
+             ORDER BY bm25(calls_fts)`).all({ $q: ftsMatch || triMatch, $participant: opts.participant ?? null, $since: opts.since ?? null, $until: opts.until ?? null }) : [];
+    for (const r of [...ftsRows, ...triRows, ...summaryRows])
+      if (!meta.has(r.call_id))
+        meta.set(r.call_id, { title: r.title, meeting_date: r.meeting_date, summarized_at: r.summarized_at });
+    const seenSid = new Set;
+    for (const r of [...ftsRows, ...triRows]) {
+      if (seenSid.has(r.sid))
+        continue;
+      seenSid.add(r.sid);
+      (idxByCall.get(r.call_id) ?? idxByCall.set(r.call_id, []).get(r.call_id)).push(r.idx);
+    }
+    for (const r of summaryRows)
+      if (!summaryByCall.has(r.call_id))
+        summaryByCall.set(r.call_id, r.snippet);
+    const rankedCalls = (rows) => {
+      const seen = new Set;
+      const out = [];
+      for (const r of rows) {
+        if (seen.has(r.call_id))
+          continue;
+        seen.add(r.call_id);
+        out.push(r.call_id);
+      }
+      return out;
+    };
+    for (const l of [rankedCalls(ftsRows), rankedCalls(triRows), rankedCalls(summaryRows)]) {
+      if (l.length) {
+        lists.push(l);
+        l.forEach((id) => mark(id, "lexical"));
+      }
+    }
+  };
+  if (mode !== "semantic")
+    runLexical();
+  let degraded = false;
+  let note;
+  const vecChunksByCall = new Map;
+  let semanticScore = new Map;
+  let headlineScores = new Map;
+  if (mode !== "lexical") {
+    const embedder = deps.embedder ?? null;
+    const m = readEmbedMeta(db);
+    const ready = embedder && metaMatchesEmbedder(m, embedder);
+    if (!ready && deps.semanticOff === true && !embedder) {
+      if (!lexicalRan)
+        runLexical();
+      note = SEMANTIC_OFF_NOTE;
+    } else if (!ready) {
+      if (mode === "semantic") {
+        if (!lexicalRan)
+          runLexical();
+        degraded = true;
+        note = embedder ? "semantic index unavailable (model/provider mismatch or not built); returned lexical results" : "no embedder configured; returned lexical results";
+      } else if (deps.embedder === null) {
+        degraded = true;
+      }
+    } else {
+      try {
+        const usable = toFtsQuery(opts.query) || toTrigramQuery(opts.query);
+        if (!usable.trim()) {} else {
+          const floor = opts.minScore ?? SEMANTIC_MIN_SCORE;
+          const q = await getQueryEmbedding(db, embedder, opts.query, { attempts: 1, timeoutMs: QUERY_EMBED_TIMEOUT_MS });
+          const vr = searchVectors(db, q, embedder.dim, { since: opts.since, until: opts.until, speaker: opts.speaker, participant: opts.participant, includeHidden: opts.includeHidden });
+          const contentKeep = (id) => (vr.contentScoreByCall.get(id) ?? -1) >= floor;
+          const headlineKeep = (id) => (vr.headlineScoreByCall.get(id) ?? -1) >= HEADLINE_MIN_SCORE;
+          for (const list of [vr.callRankSummary.filter(contentKeep), vr.callRankChunk.filter(contentKeep)]) {
+            if (list.length) {
+              lists.push(list);
+              list.forEach((id) => mark(id, "semantic"));
+            }
+          }
+          const hl = vr.callRankHeadline.filter(headlineKeep);
+          if (hl.length) {
+            lists.push(hl);
+            hl.forEach((id) => mark(id, "semantic"));
+          }
+          for (const [callId, hits2] of vr.chunkHitsByCall)
+            if (contentKeep(callId))
+              vecChunksByCall.set(callId, hits2);
+          for (const id of new Set([...vr.callRankSummary, ...vr.callRankChunk, ...vr.callRankHeadline])) {
+            if ((contentKeep(id) || headlineKeep(id)) && !meta.has(id)) {
+              const c = db.query("SELECT title, meeting_date, summarized_at FROM calls WHERE id=?").get(id);
+              if (c)
+                meta.set(id, { title: c.title, meeting_date: c.meeting_date, summarized_at: c.summarized_at });
+            }
+          }
+          semanticScore = vr.bestScoreByCall;
+          headlineScores = vr.headlineScoreByCall;
+        }
+      } catch {
+        if (!lexicalRan)
+          runLexical();
+        degraded = true;
+        note = "semantic search failed; returned lexical results";
+      }
+    }
+  }
+  const offset = opts.offset ?? 0;
+  const fused = rrfMerge(lists);
+  for (const [id, hs] of headlineScores)
+    if (hs >= HEADLINE_MIN_SCORE && fused.has(id))
+      fused.set(id, fused.get(id) + HEADLINE_BOOST * hs);
+  const ranked = [...fused.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+  const ordered = ranked.slice(offset, offset + limit);
+  const truncated = ranked.length > offset + limit;
+  const hits = ordered.map(([callId, score], i) => {
+    const mt = meta.get(callId) ?? { title: null, meeting_date: null, summarized_at: null };
+    const specs = [
+      ...pickPassageCenters(idxByCall.get(callId) ?? [], ctx, K).map((c) => ({ center: c })),
+      ...(vecChunksByCall.get(callId) ?? []).map((h) => ({ idxFrom: h.idx_from, idxTo: h.idx_to }))
+    ];
+    const passages = buildPassagesForCall(db, callId, specs, ctx, K);
+    const sum = summaryByCall.get(callId);
+    if (sum)
+      passages.push({ source: "summary", start_time: null, end_time: null, idx_from: -1, idx_to: -1, speakers: [], text: sum });
+    return {
+      call_id: callId,
+      title: mt.title,
+      meeting_date: mt.meeting_date,
+      has_summary: mt.summarized_at != null,
+      score,
+      rank: i + 1,
+      semantic_score: matchedKind.get(callId)?.has("semantic") ? semanticScore.get(callId) ?? null : null,
+      matched: [...matchedKind.get(callId) ?? []],
+      passages
+    };
+  });
+  return { hits, degraded, note, truncated };
+}
+function getCall(db, callId) {
+  return db.query("SELECT * FROM calls WHERE id = ?").get(callId) ?? null;
+}
+function getSentenceCount(db, callId) {
+  return db.query("SELECT count(*) n FROM sentences WHERE call_id = ?").get(callId).n;
+}
+function listCallSummaries(db, opts = {}) {
+  if (isPlaceholderSpeaker(opts.speaker))
+    return [];
+  const rows = db.query(`SELECT c.id AS id, c.title AS title, c.meeting_date AS meeting_date, c.summarized_at AS summarized_at,
+              coalesce(c.hidden, 0) AS hidden,
+              (SELECT count(*) FROM sentences s WHERE s.call_id = c.id) AS sentence_count
+       FROM calls c
+       WHERE ($since IS NULL OR c.meeting_date >= $since)
+         AND ($until IS NULL OR date(c.meeting_date) <= date($until))
+         AND ($speaker IS NULL OR EXISTS (SELECT 1 FROM sentences s WHERE s.call_id = c.id AND s.speaker_name = $speaker))
+         AND ($participant IS NULL OR EXISTS (
+           SELECT 1 FROM participants p WHERE p.call_id = c.id
+             AND (lower(p.name) LIKE '%' || lower($participant) || '%' OR lower(p.email) LIKE '%' || lower($participant) || '%')
+         ))
+         AND ($title IS NULL OR lower(c.title) LIKE '%' || lower($title) || '%')
+         AND ($topic IS NULL OR (c.summary_json IS NOT NULL AND EXISTS (
+           SELECT 1 FROM json_each(c.summary_json, '$.keywords') je
+           WHERE lower(je.value) LIKE '%' || lower($topic) || '%')))
+         ${visibleClause(opts.includeHidden)}
+       ORDER BY c.meeting_date DESC
+       LIMIT $limit OFFSET $offset`).all({
+    $since: opts.since ?? null,
+    $until: opts.until ?? null,
+    $speaker: opts.speaker ?? null,
+    $participant: opts.participant ?? null,
+    $title: opts.title ?? null,
+    $topic: opts.topic ?? null,
+    $limit: opts.limit ?? 50,
+    $offset: opts.offset ?? 0
+  });
+  return rows.map((r) => ({
+    id: r.id,
+    title: r.title,
+    meeting_date: r.meeting_date,
+    has_summary: r.summarized_at != null,
+    has_transcript: r.sentence_count > 0,
+    sentence_count: r.sentence_count,
+    ...opts.includeHidden ? { hidden: r.hidden !== 0 } : {}
+  }));
+}
+function listTopics(db, opts = {}) {
+  const rows = db.query(`SELECT summary_json FROM calls c
+       WHERE summarized_at IS NOT NULL AND summary_json IS NOT NULL
+         AND ($since IS NULL OR date(meeting_date) >= date($since))
+         AND ($until IS NULL OR date(meeting_date) <= date($until))
+         ${visibleClause()}`).all({ $since: opts.since ?? null, $until: opts.until ?? null });
+  const counts = new Map;
+  for (const r of rows) {
+    let kws;
+    try {
+      kws = JSON.parse(r.summary_json).keywords;
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(kws))
+      continue;
+    for (const k2 of new Set(kws))
+      if (typeof k2 === "string" && k2)
+        counts.set(k2, (counts.get(k2) ?? 0) + 1);
+  }
+  const out = [...counts].map(([topic, call_count]) => ({ topic, call_count }));
+  out.sort((a, b) => b.call_count - a.call_count || a.topic.localeCompare(b.topic));
+  return opts.limit ? out.slice(0, opts.limit) : out;
+}
+function summaryStateOf(row, hasTranscript, mode = {}) {
+  const current = row.transcript_hash === null || row.summary_hash === row.transcript_hash;
+  if (row.summarized_at !== null && current)
+    return "ready";
+  if (!hasTranscript)
+    return row.summarized_at !== null ? "ready" : "no_transcript";
+  if (mode.notesOff === true)
+    return "off";
+  if ((row.summary_attempts ?? 0) >= MAX_SUMMARY_ATTEMPTS)
+    return "failed";
+  return row.summarized_at !== null ? "updating" : "pending";
+}
+function parseJson(text) {
+  if (!text)
+    return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+function toCallDetail(row, sentenceCount = 0, mode = {}) {
+  const parsed = parseJson(row.summary_json) ?? {};
+  const arr = (v) => Array.isArray(v) ? v : [];
+  const gaps = parseJson(row.gaps);
+  const stale = row.summarized_at !== null && row.transcript_hash != null && row.summary_hash !== row.transcript_hash;
+  return {
+    id: row.id,
+    title: row.title,
+    meeting_date: row.meeting_date,
+    duration: row.duration,
+    source: row.source ?? null,
+    language: row.language ?? null,
+    meeting_code: row.meeting_code ?? null,
+    meeting_link: row.meeting_link,
+    host_email: row.host_email,
+    organizer_email: row.organizer_email,
+    calendar_type: row.calendar_type,
+    transcript_url: row.transcript_url,
+    hidden: (row.hidden ?? 0) !== 0,
+    hidden_reason: row.hidden_reason ?? null,
+    duplicate_of: row.duplicate_of ?? null,
+    overview: row.overview,
+    short_summary: row.short_summary,
+    action_items: arr(parsed.action_items).map((it) => isPlaceholderOwner(it?.owner) ? { ...it, owner: UNASSIGNED_OWNER } : it),
+    decisions: arr(parsed.decisions),
+    open_questions: arr(parsed.open_questions),
+    keywords: arr(parsed.keywords),
+    summary_model: row.summary_model,
+    summarized_at: row.summarized_at,
+    summary_state: summaryStateOf(row, sentenceCount > 0, mode),
+    summary_stale: stale,
+    summary_error: row.summary_error,
+    summary_error_kind: row.summary_error_kind ?? null,
+    summary_attempts: row.summary_attempts ?? 0,
+    summary_next_at: row.summary_next_at ?? null,
+    gaps: Array.isArray(gaps) ? gaps : null,
+    speaker_names: [],
+    participants: [],
+    sentence_count: sentenceCount,
+    has_transcript: sentenceCount > 0,
+    speaker_stats: []
+  };
+}
+function getParticipants(db, callId) {
+  return db.query("SELECT name, email FROM participants WHERE call_id = ? ORDER BY name").all(callId);
+}
+function getCallDetail(db, callId, mode = {}) {
+  const row = getCall(db, callId);
+  if (!row)
+    return null;
+  const sentence_count = getSentenceCount(db, callId);
+  return {
+    ...toCallDetail(row, sentence_count, mode),
+    speaker_names: getSpeakerNames(db, callId),
+    participants: getParticipants(db, callId),
+    speaker_stats: getSpeakerStats(db, callId)
+  };
+}
+function setHidden(db, callId, hidden, reason = null) {
+  const result = hidden ? db.prepare("UPDATE calls SET hidden = 1, hidden_reason = $r WHERE id = $id").run({ $r: reason ?? "user", $id: callId }) : db.prepare("UPDATE calls SET hidden = 0, hidden_reason = NULL, duplicate_of = NULL WHERE id = $id").run({ $id: callId });
+  return result.changes > 0;
+}
+function duplicatesOf(db, id) {
+  return db.query("SELECT id FROM calls WHERE duplicate_of = ? ORDER BY id").all(id).map((row) => row.id);
+}
+function deleteCalls(db, ids) {
+  return db.transaction(() => {
+    const vectors = ["chunks", "summary_vectors", "summary_bullets", "headline_vectors"].map((table) => db.prepare(`DELETE FROM ${table} WHERE call_id = ?`));
+    const rows = ["sentences", "speakers", "participants"].map((table) => db.prepare(`DELETE FROM ${table} WHERE call_id = ?`));
+    const call = db.prepare("DELETE FROM calls WHERE id = ?");
+    const removed = [];
+    let changed = false;
+    for (const id of ids) {
+      for (const statement of vectors)
+        if (statement.run(id).changes > 0)
+          changed = true;
+      for (const statement of rows)
+        statement.run(id);
+      if (call.run(id).changes > 0)
+        removed.push(id);
+    }
+    if (changed)
+      db.run("UPDATE embed_meta SET vec_version = vec_version + 1 WHERE id = 1");
+    return removed;
+  }).immediate();
+}
+function getTranscript(db, callId, opts = {}) {
+  return db.query(`SELECT idx, speaker_id, speaker_name, text, start_time, end_time, sentiment, kind
+       FROM sentences
+       WHERE call_id = $id
+         AND ($from IS NULL OR start_time >= $from)
+         AND ($to IS NULL OR start_time <= $to)
+       ORDER BY idx`).all({ $id: callId, $from: opts.fromTime ?? null, $to: opts.toTime ?? null });
+}
+function groupIntoTurns(sentences) {
+  const turns = [];
+  for (const s of sentences) {
+    const kind = s.kind ?? null;
+    const last = turns[turns.length - 1];
+    if (last && kind === null && last.kind === null && last.speaker_id === s.speaker_id) {
+      last.text += " " + s.text;
+      last.end_time = s.end_time;
+    } else {
+      turns.push({
+        speaker_id: s.speaker_id,
+        speaker_name: s.speaker_name,
+        text: s.text,
+        start_time: s.start_time,
+        end_time: s.end_time,
+        kind
+      });
+    }
+  }
+  return turns;
+}
+function getStats(db, mode = {}) {
+  const cov = db.query(`SELECT
+       count(*) AS calls,
+       SUM(CASE WHEN c.summarized_at IS NOT NULL THEN 1 ELSE 0 END) AS summarized,
+       SUM(CASE WHEN ${NEEDS_SUMMARY} AND coalesce(c.summary_attempts, 0) < ${MAX_SUMMARY_ATTEMPTS} THEN 1 ELSE 0 END) AS pending,
+       SUM(CASE WHEN ${NEEDS_SUMMARY} AND coalesce(c.summary_attempts, 0) >= ${MAX_SUMMARY_ATTEMPTS} THEN 1 ELSE 0 END) AS failed,
+       min(c.meeting_date) AS lo, max(c.meeting_date) AS hi
+     FROM calls c WHERE coalesce(c.hidden, 0) = 0`).get();
+  const sentences = db.query("SELECT count(*) n FROM sentences s JOIN calls c ON c.id = s.call_id WHERE coalesce(c.hidden, 0) = 0").get().n;
+  const hidden = db.query("SELECT count(*) n FROM calls WHERE coalesce(hidden, 0) != 0").get().n;
+  return {
+    calls: cov.calls,
+    sentences,
+    summarized: cov.summarized ?? 0,
+    pending: mode.notesOff === true ? 0 : cov.pending ?? 0,
+    notes: mode.notesOff === true ? "off" : "on",
+    failed: cov.failed ?? 0,
+    hidden,
+    earliest: cov.lo ?? null,
+    latest: cov.hi ?? null
+  };
+}
+function getPendingCalls(db, opts = {}) {
+  if (opts.callId) {
+    const row = db.query("SELECT id FROM calls WHERE id = ?").get(opts.callId);
+    return row ? [opts.callId] : [];
+  }
+  const condition = opts.force ? "EXISTS (SELECT 1 FROM sentences s WHERE s.call_id = c.id)" : `${NEEDS_SUMMARY}
+       AND coalesce(c.summary_attempts, 0) < ${MAX_SUMMARY_ATTEMPTS}
+       AND (c.summary_next_at IS NULL OR c.summary_next_at <= $now)`;
+  const rows = db.query(`SELECT c.id AS id FROM calls c
+       WHERE ${condition}
+         AND coalesce(c.hidden, 0) = 0
+         AND ($since IS NULL OR coalesce(c.meeting_date, c.synced_at) >= $since)
+       ORDER BY coalesce(c.meeting_date, c.synced_at) DESC
+       LIMIT $limit`).all({ $limit: opts.limit ?? 1000, $now: (opts.now ?? new Date).toISOString(), $since: opts.since ?? null });
+  return rows.map((r) => r.id);
+}
+function countBacklog(db, before, now = new Date) {
+  return db.query(`SELECT count(*) n FROM calls c
+     WHERE ${NEEDS_SUMMARY}
+       AND coalesce(c.summary_attempts, 0) < ${MAX_SUMMARY_ATTEMPTS}
+       AND (c.summary_next_at IS NULL OR c.summary_next_at <= $now)
+       AND coalesce(c.hidden, 0) = 0
+       AND coalesce(c.meeting_date, c.synced_at) < $before`).get({ $before: before, $now: now.toISOString() }).n;
+}
+function renderActionItems(items) {
+  const byOwner = new Map;
+  for (const it of items) {
+    const owner = it.owner || UNASSIGNED_OWNER;
+    const list = byOwner.get(owner) ?? [];
+    list.push(it);
+    byOwner.set(owner, list);
+  }
+  const blocks = [];
+  for (const [owner, list] of byOwner) {
+    const lines = list.map((it) => `- ${it.task}${it.due ? ` (${it.due})` : ""}`);
+    blocks.push(`**${owner}**
+${lines.join(`
+`)}`);
+  }
+  return blocks.join(`
+
+`);
+}
+function saveSummary(db, callId, s, model, nowIso, opts) {
+  const conditional = opts !== undefined && "transcriptHash" in opts;
+  const result = db.prepare(`UPDATE calls SET overview=$o, short_summary=$s, action_items=$a, summary_json=$j,
+       summary_model=$m, summarized_at=$t, summary_error=NULL, summary_error_kind=NULL, summary_attempts=0,
+       summary_next_at=NULL, summary_usage=$u, summary_hash=${conditional ? "$h" : "transcript_hash"}
+     WHERE id=$id ${conditional ? "AND transcript_hash IS $h" : ""} ${opts?.visibleOnly === true ? "AND coalesce(hidden, 0) = 0" : ""}`).run({
+    $o: s.overview,
+    $s: s.short_summary,
+    $a: renderActionItems(s.action_items),
+    $j: JSON.stringify(s),
+    $m: model,
+    $t: nowIso,
+    $id: callId,
+    $u: opts?.usage ? JSON.stringify(opts.usage) : null,
+    ...conditional ? { $h: opts.transcriptHash ?? null } : {}
+  });
+  return result.changes > 0;
+}
+function recordSummaryFailure(db, callId, f) {
+  const guarded = "transcriptHash" in f;
+  const same = guarded ? "AND transcript_hash IS $h" : "";
+  const params = { $id: callId, ...guarded ? { $h: f.transcriptHash ?? null } : {} };
+  return db.transaction(() => {
+    const row = db.query(`SELECT summary_attempts, summary_next_at FROM calls WHERE id = $id ${same}`).get(params);
+    if (!row)
+      return { attempts: 0, nextAt: null, recorded: false };
+    let attempts = row.summary_attempts ?? 0;
+    let nextAt = row.summary_next_at;
+    if (f.charge) {
+      attempts += 1;
+      nextAt = new Date(f.now.getTime() + SUMMARY_BACKOFF_MS[Math.min(attempts, SUMMARY_BACKOFF_MS.length) - 1]).toISOString();
+    } else if (f.deferMs !== undefined) {
+      nextAt = new Date(f.now.getTime() + f.deferMs).toISOString();
+    }
+    db.prepare(`UPDATE calls SET summary_error=$e, summary_error_kind=$k, summary_attempts=$a, summary_next_at=$n WHERE id=$id ${same}`).run({ ...params, $e: f.message.slice(0, 1000), $k: f.kind, $a: attempts, $n: nextAt });
+    return { attempts, nextAt, recorded: true };
+  }).immediate();
+}
+function resetSummaryAttempts(db, callId) {
+  return db.prepare("UPDATE calls SET summary_attempts=0, summary_next_at=NULL, summary_error_kind=NULL, summary_error=NULL WHERE id=?").run(callId).changes > 0;
+}
+function listSpeakers(db, opts = {}) {
+  return db.query(`SELECT s.speaker_name AS name, COUNT(DISTINCT s.call_id) AS call_count
+       FROM sentences s JOIN calls c ON c.id = s.call_id
+       WHERE s.speaker_name IS NOT NULL AND NOT ${placeholderSql("s.speaker_name")} AND s.speaker_name <> $presentation
+         AND ($since IS NULL OR c.meeting_date >= $since)
+         AND ($until IS NULL OR date(c.meeting_date) <= date($until))
+         ${visibleClause()}
+       GROUP BY s.speaker_name
+       ORDER BY call_count DESC, name`).all({ $since: opts.since ?? null, $until: opts.until ?? null, $presentation: PRESENTATION_SPEAKER });
+}
+function listOwners(db, opts = {}) {
+  const rows = db.query(`SELECT id, summary_json FROM calls c WHERE summarized_at IS NOT NULL AND summary_json IS NOT NULL
+       AND ($since IS NULL OR date(meeting_date) >= date($since))
+       AND ($until IS NULL OR date(meeting_date) <= date($until))
+       ${visibleClause()}`).all({ $since: opts.since ?? null, $until: opts.until ?? null });
+  const tasks = new Map;
+  const calls = new Map;
+  for (const r of rows) {
+    let items;
+    try {
+      items = JSON.parse(r.summary_json).action_items;
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(items))
+      continue;
+    for (const it of items) {
+      if (!it || typeof it.task !== "string")
+        continue;
+      const owner = taskOwner(it.owner);
+      tasks.set(owner, (tasks.get(owner) ?? 0) + 1);
+      (calls.get(owner) ?? calls.set(owner, new Set).get(owner)).add(r.id);
+    }
+  }
+  return [...tasks].map(([owner, task_count]) => ({ owner, task_count, call_count: calls.get(owner).size })).sort((a, b) => b.task_count - a.task_count || a.owner.localeCompare(b.owner));
+}
+function getSpeakerNames(db, callId) {
+  const rows = db.query("SELECT DISTINCT speaker_name FROM sentences WHERE call_id = ? AND speaker_name IS NOT NULL ORDER BY speaker_name").all(callId);
+  return rows.map((r) => r.speaker_name);
+}
+function getSpeakerStats(db, callId) {
+  return db.query(`SELECT speaker_name AS name,
+              COALESCE(SUM(end_time - start_time), 0) AS talk_seconds,
+              COUNT(*) AS sentence_count
+       FROM sentences
+       WHERE call_id = ? AND speaker_name IS NOT NULL
+       GROUP BY speaker_name
+       ORDER BY talk_seconds DESC, name`).all(callId);
+}
+function getActionItems(db, opts = {}) {
+  const rows = db.query(`SELECT id, title, meeting_date, summary_json FROM calls c
+       WHERE summarized_at IS NOT NULL
+         AND ($since IS NULL OR date(meeting_date) >= date($since))
+         AND ($until IS NULL OR date(meeting_date) <= date($until))
+         ${visibleClause()}
+       ORDER BY meeting_date DESC`).all({ $since: opts.since ?? null, $until: opts.until ?? null });
+  const ownerNeedle = opts.owner?.toLowerCase();
+  const taskNeedle = opts.query?.toLowerCase();
+  const out = [];
+  for (const r of rows) {
+    if (!r.summary_json)
+      continue;
+    let items = [];
+    try {
+      const parsed = JSON.parse(r.summary_json);
+      if (Array.isArray(parsed.action_items))
+        items = parsed.action_items;
+    } catch {}
+    for (const it of items) {
+      if (!it || typeof it.task !== "string")
+        continue;
+      const owner = taskOwner(it.owner);
+      if (ownerNeedle && !owner.toLowerCase().includes(ownerNeedle))
+        continue;
+      if (opts.due_before && !(it.due && it.due <= opts.due_before))
+        continue;
+      if (taskNeedle && !it.task.toLowerCase().includes(taskNeedle))
+        continue;
+      out.push({ call_id: r.id, title: r.title, meeting_date: r.meeting_date, owner, task: it.task, due: it.due ?? null });
+    }
+  }
+  const offset = opts.offset ?? 0;
+  return out.slice(offset, opts.limit ? offset + opts.limit : undefined);
+}
+function listSummaryItems(db, kind, opts = {}) {
+  const rows = db.query(`SELECT id, title, meeting_date, summary_json FROM calls c
+     WHERE summarized_at IS NOT NULL AND summary_json IS NOT NULL
+       AND ($since IS NULL OR date(meeting_date) >= date($since))
+       AND ($until IS NULL OR date(meeting_date) <= date($until))
+       ${visibleClause()}
+     ORDER BY meeting_date DESC`).all({ $since: opts.since ?? null, $until: opts.until ?? null });
+  const needle = opts.query?.toLowerCase();
+  const out = [];
+  for (const r of rows) {
+    let arr;
+    try {
+      arr = JSON.parse(r.summary_json)[kind];
+    } catch {
+      continue;
+    }
+    if (Array.isArray(arr))
+      for (const t of arr) {
+        if (typeof t !== "string" || !t)
+          continue;
+        if (needle && !t.toLowerCase().includes(needle))
+          continue;
+        out.push({ call_id: r.id, title: r.title, meeting_date: r.meeting_date, text: t });
+      }
+  }
+  const offset = opts.offset ?? 0;
+  return out.slice(offset, opts.limit ? offset + opts.limit : undefined);
+}
+function relatedCalls(db, callId, embedder, limit = 5, minScore = -Infinity) {
+  const m = readEmbedMeta(db);
+  if (!embedder || !metaMatchesEmbedder(m, embedder))
+    return [];
+  const dim = embedder.dim;
+  const self2 = db.query("SELECT embedding FROM summary_vectors WHERE call_id=?").get(callId);
+  if (!self2)
+    return [];
+  const q = fromBlob(self2.embedding, dim);
+  const rows = db.query(`SELECT sv.call_id, sv.embedding, c.title, c.meeting_date
+     FROM summary_vectors sv JOIN calls c ON c.id = sv.call_id WHERE sv.call_id != $id ${visibleClause()}`).all({ $id: callId });
+  return rows.map((r) => ({ call_id: r.call_id, title: r.title, meeting_date: r.meeting_date, similarity: dot(q, fromBlob(r.embedding, dim)) })).filter((r) => r.similarity >= minScore).sort((a, b) => b.similarity - a.similarity).slice(0, limit);
+}
+async function searchWithinCall(db, callId, query, deps = {}) {
+  const mode = deps.mode ?? "auto";
+  const limit = deps.limit ?? 5;
+  const ctx = deps.context ?? 2;
+  const call = getCall(db, callId);
+  if (!call)
+    return { passages: [], degraded: false, note: "call not found" };
+  const hiddenInfo = (call.hidden ?? 0) !== 0 ? { hidden: true, hidden_reason: call.hidden_reason ?? null, duplicate_of: call.duplicate_of ?? null } : {};
+  const semanticOff = deps.semanticOff === true && !deps.embedder;
+  const centers = [];
+  if (mode !== "semantic" || semanticOff) {
+    const m = toFtsQuery(query);
+    if (m)
+      for (const r of db.query(`SELECT s.idx FROM sentences_fts JOIN sentences s ON s.id=sentences_fts.rowid WHERE sentences_fts MATCH $q AND s.call_id=$id ORDER BY bm25(sentences_fts)`).all({ $q: m, $id: callId }))
+        centers.push(r.idx);
+  }
+  const ranges = [];
+  let degraded = false;
+  let note;
+  if (mode !== "lexical" && semanticOff)
+    note = SEMANTIC_OFF_NOTE;
+  else if (mode !== "lexical") {
+    const m = readEmbedMeta(db);
+    const ready = deps.embedder && metaMatchesEmbedder(m, deps.embedder);
+    const usable = toFtsQuery(query) || toTrigramQuery(query);
+    if (!ready) {
+      degraded = true;
+      note = "semantic unavailable; lexical only";
+    } else if (usable.trim()) {
+      try {
+        const q = await getQueryEmbedding(db, deps.embedder, query, { attempts: 1, timeoutMs: QUERY_EMBED_TIMEOUT_MS });
+        const chunks = db.query("SELECT idx_from, idx_to, embedding FROM chunks WHERE call_id=?").all(callId);
+        chunks.map((c) => ({ c, score: dot(q, fromBlob(c.embedding, deps.embedder.dim)) })).sort((a, b) => b.score - a.score).slice(0, limit).forEach((x) => ranges.push({ idxFrom: x.c.idx_from, idxTo: x.c.idx_to }));
+      } catch {
+        degraded = true;
+        note = "semantic failed; lexical only";
+      }
+    }
+  }
+  const centerSpecs = centers.map((c) => ({ center: c }));
+  const rangeSpecs = ranges;
+  const specs = [];
+  for (let i = 0;i < Math.max(centerSpecs.length, rangeSpecs.length); i++) {
+    if (i < centerSpecs.length)
+      specs.push(centerSpecs[i]);
+    if (i < rangeSpecs.length)
+      specs.push(rangeSpecs[i]);
+  }
+  return { passages: buildPassagesForCall(db, callId, specs, ctx, limit), degraded, ...note === undefined ? {} : { note }, ...hiddenInfo };
+}
+var SEMANTIC_MIN_SCORE = 0.46, HEADLINE_MIN_SCORE = 0.45, QUERY_EMBED_TIMEOUT_MS = 5000, HEADLINE_BOOST = 0.1, SEMANTIC_OFF_NOTE = "semantic search is off (embed_provider none): keyword results only", MAX_SUMMARY_ATTEMPTS = 3, SUMMARY_BACKOFF_MS, NEEDS_SUMMARY = `EXISTS (SELECT 1 FROM sentences s WHERE s.call_id = c.id)
+  AND (c.summarized_at IS NULL OR (c.transcript_hash IS NOT NULL AND c.summary_hash IS NOT c.transcript_hash))`;
+var init_queries = __esm(() => {
+  init_vectors();
+  init_prompt();
+  init_speakers();
+  SUMMARY_BACKOFF_MS = [60 * 60000, 6 * 60 * 60000, 24 * 60 * 60000];
+});
+
+// src/summarize/input.ts
+function zoneOrLocal(zone) {
+  if (zone) {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: zone });
+      return zone;
+    } catch {}
+  }
+  return Intl.DateTimeFormat().resolvedOptions().timeZone;
+}
+function formatMeetingDate(meetingDate, timeZone) {
+  const text = (meetingDate ?? "").trim();
+  if (!text)
+    return "(unknown)";
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.exec(text);
+  if (dateOnly) {
+    const [y, m, d] = text.split("-").map(Number);
+    const weekday = WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
+    return `${text} (${weekday})`;
+  }
+  const at = Date.parse(text);
+  if (!Number.isFinite(at))
+    return text.slice(0, 10) || "(unknown)";
+  const zone = zoneOrLocal(timeZone);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: zone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    weekday: "long"
+  }).formatToParts(new Date(at));
+  const get = (type) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")} (${get("weekday")}), ${get("hour")}:${get("minute")}, time zone ${zone}`;
+}
+function clock(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor(s % 3600 / 60);
+  const sec = s % 60;
+  const mmss = `${String(m).padStart(h > 0 ? 2 : 1, "0")}:${String(sec).padStart(2, "0")}`;
+  return h > 0 ? `${h}:${mmss}` : mmss;
+}
+function describeGaps(gaps) {
+  let list = gaps;
+  if (typeof gaps === "string") {
+    try {
+      list = JSON.parse(gaps);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(list))
+    return null;
+  const spans2 = list.map((g) => typeof g === "object" && g !== null ? g : null).map((g) => {
+    const start = Number(g?.startTime ?? g?.start);
+    const end = Number(g?.endTime ?? g?.end);
+    return Number.isFinite(start) && Number.isFinite(end) && end > start ? `${clock(start)}-${clock(end)}` : null;
+  }).filter((s) => s !== null);
+  return spans2.length ? [...new Set(spans2)].join(", ") : null;
+}
+function buildSummaryInput(template, meta, participants, turns, opts = {}) {
+  const people = participants.filter((n) => !isPlaceholderSpeaker(n) && !isPresentationSpeaker(n));
+  const voices = participants.filter((n) => isPlaceholderSpeaker(n));
+  const names = people.length ? people.map((n) => `- ${n}`).join(`
+`) : "- (unknown)";
+  const voiceNote = voices.length ? `
+UNIDENTIFIED VOICES: ${voices.join(", ")}. These transcript labels stand for voices the recorder could not name; they are not names, and the people behind them are unknown. Summarize what they said, but never make one an owner (a task only such a voice took on is "${UNASSIGNED_OWNER}") and do not guess which participant a voice is.
+` : "";
+  const presentationNote = participants.some((n) => isPresentationSpeaker(n)) ? `
+PRESENTATION: "${PRESENTATION_SPEAKER}" in the transcript is audio shared to the call (a video or a recording playing), not a participant. Summarize what it said as what was presented, never as someone's own words, and never make it an owner.
+` : "";
+  const chatNote = turns.some((t) => chatKind(t.kind) !== null) ? `
+CHAT: lines marked "(chat)" or "(private chat)" were typed into the meeting's chat panel, not spoken. A link or a note pasted there is part of what that participant said: summarize it with the rest, and keep a link exactly as written.
+` : "";
+  const body = turns.map((t) => turnLine(t.speaker_name, t.kind, t.text)).join(`
+`);
+  const gaps = describeGaps(meta.gaps ?? null);
+  const gapNote = gaps ? `
+GAPS: parts of the call could not be transcribed (${gaps}, minutes:seconds from the start); do not guess what was said then.
+` : "";
+  let text = `${template}
+
+MEETING DATE: ${formatMeetingDate(meta.meetingDate, opts.timeZone)}
+TITLE: ${meta.title ?? "(untitled)"}
+
+PARTICIPANTS:
+${names}
+${voiceNote}${presentationNote}${chatNote}${gapNote}
+TRANSCRIPT:
+${body}
+`;
+  if (opts.outputLanguage) {
+    const language = languageName(opts.outputLanguage);
+    text += `
+OUTPUT LANGUAGE: write every field in ${language}, whatever language the transcript is in. Keep names exactly as in PARTICIPANTS and the owner "${UNASSIGNED_OWNER}" untranslated. Return only the JSON object; do not call tools.
+`;
+    if (opts.languageRetry)
+      text += `IMPORTANT: the previous answer was not written in ${language}. Write the overview, short_summary, tasks, decisions, open questions and keywords in ${language}.
+`;
+  }
+  return text;
+}
+var WEEKDAYS;
+var init_input = __esm(() => {
+  init_prompt();
+  init_speakers();
+  WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+});
+
+// src/summarize/schema.ts
+function scopeOf(kind) {
+  return CALL_FAILURE_KINDS.includes(kind) ? "call" : "provider";
+}
+function summaryFailure(message, kind = "unknown", scope = scopeOf(kind), retryAt) {
+  return retryAt === undefined ? { ok: false, message, kind, scope } : { ok: false, message, kind, scope, retryAt };
+}
+function adaptiveTimeoutMs(transcriptChars, override = null) {
+  if (override !== null && override > 0)
+    return override;
+  return Math.min(30 * 60000, 180000 + Math.ceil(Math.max(0, transcriptChars) / 1000) * 4000);
+}
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function isStringArray(value) {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+function decodeSummary(value) {
+  if (!isRecord(value))
+    return null;
+  if (typeof value.overview !== "string" || typeof value.short_summary !== "string")
+    return null;
+  if (!Array.isArray(value.action_items) || !value.action_items.every((item) => isRecord(item) && typeof item.owner === "string" && typeof item.task === "string" && (typeof item.due === "string" || item.due === null)))
+    return null;
+  if (!isStringArray(value.decisions) || !isStringArray(value.open_questions) || !isStringArray(value.keywords))
+    return null;
+  return {
+    overview: value.overview,
+    short_summary: value.short_summary,
+    action_items: value.action_items.map((item) => ({ owner: item.owner, task: item.task, due: item.due })),
+    decisions: value.decisions,
+    open_questions: value.open_questions,
+    keywords: value.keywords
+  };
+}
+var CALL_FAILURE_KINDS, PROVIDER_FAILURE_KINDS, TRANSIENT_KINDS, SUMMARY_SCHEMA, PROBE_SCHEMA, PROBE_PROMPT = 'This is a connectivity check. Return the JSON object {"ok": true}.';
+var init_schema = __esm(() => {
+  CALL_FAILURE_KINDS = ["output_invalid", "structured_output_exhausted", "prompt_too_long", "timeout"];
+  PROVIDER_FAILURE_KINDS = [
+    "auth",
+    "quota",
+    "plan_unsupported",
+    "rate_limited",
+    "overloaded",
+    "cli_error",
+    "schema_rejected",
+    "model_unavailable",
+    "not_installed",
+    "unknown"
+  ];
+  TRANSIENT_KINDS = ["rate_limited", "overloaded", "unknown"];
+  SUMMARY_SCHEMA = {
+    type: "object",
+    properties: {
+      overview: { type: "string" },
+      short_summary: { type: "string" },
+      action_items: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            owner: { type: "string" },
+            task: { type: "string" },
+            due: { type: ["string", "null"] }
+          },
+          required: ["owner", "task", "due"],
+          additionalProperties: false
+        }
+      },
+      decisions: { type: "array", items: { type: "string" } },
+      open_questions: { type: "array", items: { type: "string" } },
+      keywords: { type: "array", items: { type: "string" } }
+    },
+    required: ["overview", "short_summary", "action_items", "decisions", "open_questions", "keywords"],
+    additionalProperties: false
+  };
+  PROBE_SCHEMA = {
+    type: "object",
+    properties: { ok: { type: "boolean" } },
+    required: ["ok"],
+    additionalProperties: false
+  };
+});
+
+// src/summarize/validate.ts
+function languageCode(language) {
+  const l = language.trim().toLowerCase();
+  if (l.startsWith("ru") || l === "russian")
+    return "ru";
+  if (l.startsWith("en") || l === "english")
+    return "en";
+  return null;
+}
+function scriptShare(text, code) {
+  let own = 0;
+  let total = 0;
+  for (const ch of text) {
+    const cyr = SCRIPTS.ru.test(ch);
+    const lat = !cyr && SCRIPTS.en.test(ch);
+    if (!cyr && !lat)
+      continue;
+    total++;
+    if (code === "ru" && cyr || code === "en" && lat)
+      own++;
+  }
+  return total < MIN_LETTERS ? null : own / total;
+}
+function nameLike(word) {
+  return /[\p{Lu}\p{N}]/u.test(word) || /[-_./+#]/.test(word);
+}
+function scriptOf(word) {
+  if (SCRIPTS.ru.test(word))
+    return "ru";
+  return SCRIPTS.en.test(word) ? "en" : null;
+}
+function sourceFilter(transcript, extra) {
+  const ru = scriptShare(transcript, "ru");
+  const held = ru === null ? null : ru >= HELD_IN_SCRIPT ? "ru" : "en";
+  const exact = new Set;
+  const folded = new Set;
+  for (const word of [transcript, ...extra].join(`
+`).match(WORD) ?? []) {
+    for (const part of [word, ...word.split(INNER).filter(Boolean)]) {
+      exact.add(part);
+      folded.add(part.toLowerCase());
+    }
+  }
+  const known = (word, fold2) => {
+    const set = fold2 ? folded : exact;
+    const key = (w) => fold2 ? w.toLowerCase() : w;
+    if (set.has(key(word)))
+      return true;
+    const parts = word.split(INNER).filter(Boolean);
+    return parts.length > 1 && parts.every((part) => set.has(key(part)));
+  };
+  return (word) => {
+    const script = scriptOf(word);
+    if (script === null)
+      return false;
+    if (held !== null && script !== held)
+      return known(word, true);
+    return nameLike(word) && known(word, false);
+  };
+}
+function prose(text, names, excused) {
+  let out = text;
+  for (const name of names)
+    if (name.trim())
+      out = out.split(name).join(" ");
+  return out.replace(WORD, (word) => excused(word) ? " " : word);
+}
+function languageShare(summary, opts) {
+  const code = languageCode(opts.outputLanguage);
+  if (code !== "ru" && code !== "en")
+    return null;
+  const excused = opts.source !== undefined || summary.keywords.length > 0 ? sourceFilter(opts.source?.transcript ?? "", [opts.source?.title ?? "", ...summary.keywords]) : () => false;
+  const measure = (text) => scriptShare(prose(text, opts.participants, excused), code);
+  return { short: measure(summary.short_summary), whole: measure(`${summary.overview}
+${summary.short_summary}`) };
+}
+function isRealDate(text) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text))
+    return false;
+  const [y, m, d] = text.split("-").map(Number);
+  const date = new Date(Date.UTC(y, m - 1, d));
+  return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
+}
+function saneDue(due, meetingDate) {
+  if (due === null)
+    return null;
+  const text = due.trim();
+  if (!isRealDate(text))
+    return null;
+  const at = Date.parse(`${text}T00:00:00Z`);
+  const meeting = meetingDate ? Date.parse(meetingDate) : Number.NaN;
+  if (Number.isFinite(meeting))
+    return at >= meeting - 366 * DAY && at <= meeting + 3 * 366 * DAY ? text : null;
+  const year = Number(text.slice(0, 4));
+  return year >= 2000 && year <= 2100 ? text : null;
+}
+function validateSummary(summary, opts) {
+  const fixes = [];
+  const byKey = new Map(opts.participants.filter((name) => !isPlaceholderSpeaker(name.trim()) && !isPresentationSpeaker(name.trim())).map((name) => [name.trim().toLowerCase(), name]));
+  const actionItems = summary.action_items.map((item) => {
+    const owner = item.owner.trim();
+    let fixedOwner = owner === "" ? UNASSIGNED_OWNER : owner;
+    if (fixedOwner.toLowerCase() === UNASSIGNED_OWNER)
+      fixedOwner = UNASSIGNED_OWNER;
+    else if (isPlaceholderSpeaker(fixedOwner)) {
+      fixes.push(`owner "${owner}" is an unidentified voice, not a person`);
+      fixedOwner = UNASSIGNED_OWNER;
+    } else if (isPresentationSpeaker(fixedOwner)) {
+      fixes.push(`owner "${owner}" is the presentation, not a person`);
+      fixedOwner = UNASSIGNED_OWNER;
+    } else if (opts.participants.length > 0) {
+      const known = byKey.get(fixedOwner.toLowerCase());
+      if (known === undefined) {
+        fixes.push(`owner "${owner}" is not a participant`);
+        fixedOwner = UNASSIGNED_OWNER;
+      } else
+        fixedOwner = known;
+    }
+    const due = saneDue(item.due, opts.meetingDate);
+    if (item.due !== null && due === null)
+      fixes.push(`due "${item.due}" is not a usable date`);
+    return { owner: fixedOwner, task: item.task.trim(), due };
+  }).filter((item) => item.task !== "");
+  const fixed = { ...summary, action_items: actionItems };
+  if (summary.overview.trim() === "") {
+    return { ok: false, reason: "empty", message: "the summary has an empty overview", summary: fixed, fixes };
+  }
+  const shares = languageShare(summary, opts);
+  const share = shares === null ? null : shares.short ?? shares.whole;
+  if (share !== null && share < SCRIPT_SHARE_MIN) {
+    return {
+      ok: false,
+      reason: "language",
+      summary: fixed,
+      fixes,
+      message: `the summary is not in the output language (${languageCode(opts.outputLanguage)}: ${Math.round(share * 100)}% of its letters)`
+    };
+  }
+  return { ok: true, summary: fixed, fixes };
+}
+var SCRIPT_SHARE_MIN = 0.5, MIN_LETTERS = 20, HELD_IN_SCRIPT = 0.5, SCRIPTS, WORD, INNER, DAY = 86400000;
+var init_validate = __esm(() => {
+  init_prompt();
+  init_speakers();
+  SCRIPTS = { ru: /\p{Script=Cyrillic}/u, en: /\p{Script=Latin}/u };
+  WORD = /[\p{L}\p{N}]+(?:[-_./+#'][\p{L}\p{N}]+)*[+#]*/gu;
+  INNER = /[-_./+#']+/u;
+});
+
+// src/summarize/index.ts
+function backlogCutoff(now) {
+  return new Date(now.getTime() - BACKLOG_DAYS * 86400000).toISOString();
+}
+function wordCount(turns) {
+  let n = 0;
+  for (const t of turns)
+    n += t.text.split(/\s+/u).filter(Boolean).length;
+  return n;
+}
+function stubSummary(turns) {
+  const bullets = turns.filter((t) => t.text.trim() !== "").map((t) => `- **${speakerLabel(t.speaker_name, t.kind)}**: ${oneLine(t.text.trim())}`);
+  return {
+    overview: bullets.join(`
+`) || "- (nothing was said)",
+    short_summary: "",
+    action_items: [],
+    decisions: [],
+    open_questions: [],
+    keywords: []
+  };
+}
+function hiddenNow(db, callId) {
+  const row = db.query("SELECT coalesce(hidden, 0) AS hidden FROM calls WHERE id = ?").get(callId);
+  return row === null || row.hidden !== 0;
+}
+function recordingSummaryJob(db, id, byId = false) {
+  return {
+    id,
+    load() {
+      const row = getCall(db, id);
+      if (!row || !byId && (row.hidden ?? 0) !== 0)
+        return null;
+      const transcript = { transcriptHash: row.transcript_hash };
+      return {
+        meta: { title: row.title, meetingDate: row.meeting_date, gaps: row.gaps },
+        names: getSpeakerNames(db, id),
+        turns: groupIntoTurns(getTranscript(db, id)),
+        attempts: row.summary_attempts ?? 0,
+        errorKind: row.summary_error_kind,
+        callId: id,
+        current: () => byId || !hiddenNow(db, id),
+        save: (notes, model, iso, usage) => saveSummary(db, id, notes, model, iso, { ...transcript, visibleOnly: !byId, usage }),
+        fail: (record) => {
+          recordSummaryFailure(db, id, { ...record, ...transcript });
+        }
+      };
+    }
+  };
+}
+async function summarizeWork(id, work, template, deps) {
+  const { meta, names, turns, callId } = work;
+  if (wordCount(turns) < (deps.stubWords ?? STUB_MAX_WORDS)) {
+    const saved2 = work.save(stubSummary(turns), STUB_MODEL, deps.now().toISOString(), { provider: "local", model: STUB_MODEL });
+    return saved2 ? { kind: "stub" } : { kind: "discarded" };
+  }
+  const runsLeft = () => deps.runsLeft ? deps.runsLeft() : Number.POSITIVE_INFINITY;
+  if (runsLeft() <= 0)
+    return { kind: "budget" };
+  const effort = work.errorKind === "timeout" && work.attempts >= 2 ? "low" : undefined;
+  const promptOpts = { outputLanguage: deps.outputLanguage, timeZone: deps.timeZone };
+  const transcriptChars = turns.reduce((n, t) => n + t.text.length, 0);
+  const source = { transcript: turns.map((t) => t.text).join(`
+`), title: meta.title };
+  const check = (summary) => validateSummary(summary, {
+    outputLanguage: deps.outputLanguage ?? "",
+    participants: names,
+    meetingDate: meta.meetingDate,
+    source
+  });
+  const ask = async (languageRetry) => {
+    const prompt = buildSummaryInput(template, meta, names, turns, { ...promptOpts, languageRetry });
+    const beforeAttempt = () => {
+      if (!work.current())
+        throw new SummaryWorkChanged;
+      if (runsLeft() <= 0)
+        throw new SummaryBudgetExhausted;
+      deps.onRun?.();
+    };
+    if (!deps.summarizer.managesAttempts)
+      beforeAttempt();
+    return deps.summarizer.run({
+      prompt,
+      transcriptChars,
+      callId,
+      ...deps.summarizer.managesAttempts && { beforeAttempt },
+      ...effort && { effort }
+    });
+  };
+  let first;
+  try {
+    first = await ask(false);
+  } catch (error) {
+    if (error instanceof SummaryBudgetExhausted)
+      return { kind: "budget" };
+    if (error instanceof SummaryWorkChanged)
+      return { kind: "discarded" };
+    throw error;
+  }
+  if (!first.ok)
+    return { kind: "failed", failure: first };
+  deps.onSuccess?.();
+  let result = first;
+  let validation = check(first.summary);
+  let warning;
+  if (!validation.ok && validation.reason === "language") {
+    if (!work.current())
+      return { kind: "discarded" };
+    deps.log?.(`summarize ${id}: ${validation.message}; asking once more`);
+    let second = null;
+    try {
+      if (runsLeft() > 0)
+        second = await ask(true);
+    } catch (error) {
+      if (error instanceof SummaryWorkChanged)
+        return { kind: "discarded" };
+      if (!(error instanceof SummaryBudgetExhausted))
+        throw error;
+    }
+    if (second?.ok) {
+      deps.onSuccess?.();
+      const again = check(second.summary);
+      if (again.ok || again.reason === "language") {
+        result = second;
+        validation = again;
+      }
+    }
+    if (!validation.ok && validation.reason === "language")
+      warning = "language";
+  }
+  if (!validation.ok && validation.reason === "empty") {
+    return { kind: "failed", failure: summaryFailure(validation.message, "output_invalid") };
+  }
+  for (const fix of validation.fixes)
+    deps.log?.(`summarize ${id}: ${fix}`);
+  const usage = { ...result.usage ?? {}, ...result.usage?.model === undefined ? { model: result.model } : {}, ...warning ? { warning } : {} };
+  const saved = work.save(validation.summary, result.model, deps.now().toISOString(), usage);
+  return saved ? { kind: "ok" } : { kind: "discarded" };
+}
+async function summarize(db, opts, deps) {
+  const byId = Boolean(opts.callId);
+  if (opts.callId)
+    resetSummaryAttempts(db, opts.callId);
+  const ids = getPendingCalls(db, { callId: opts.callId, force: opts.force, limit: opts.limit, now: deps.now(), since: opts.since ?? null });
+  return summarizeJobs(ids.map((id) => recordingSummaryJob(db, id, byId)), deps);
+}
+async function summarizeJobs(jobs, deps) {
+  const report = { total: jobs.length, ok: 0, failed: 0, stubbed: 0, discarded: 0, errors: [] };
+  if (jobs.length === 0)
+    return report;
+  const template = deps.loadPrompt();
+  const maxInARow = Math.max(1, deps.maxCallFailuresInARow ?? MAX_CALL_FAILURES_IN_A_ROW);
+  let inARow = 0;
+  for (const { id, load } of jobs) {
+    if (deps.shouldStop?.()) {
+      report.stopped = { reason: "stopping" };
+      break;
+    }
+    deps.onCall?.();
+    const work = load();
+    if (!work) {
+      report.discarded++;
+      continue;
+    }
+    const outcome = await summarizeWork(id, work, template, deps);
+    if (outcome.kind === "ok") {
+      report.ok++;
+      inARow = 0;
+    } else if (outcome.kind === "stub") {
+      report.ok++;
+      report.stubbed++;
+    } else if (outcome.kind === "discarded")
+      report.discarded++;
+    else if (outcome.kind === "budget") {
+      report.stopped = { reason: "budget" };
+      break;
+    } else {
+      const f = outcome.failure;
+      report.failed++;
+      report.errors.push({ callId: id, error: f.message, kind: f.kind, scope: f.scope });
+      const record = { kind: f.kind, message: f.message, now: deps.now() };
+      if (f.scope === "call" && (deps.evidence?.() ?? true)) {
+        work.fail({ ...record, charge: true });
+        if (++inARow < maxInARow)
+          continue;
+        deps.onStop?.(f);
+        report.stopped = { reason: "provider", failure: f, callFailuresInARow: inARow };
+        break;
+      }
+      work.fail(f.scope === "call" ? { ...record, charge: false, deferMs: UNPROVEN_DEFER_MS } : { ...record, charge: false });
+      deps.onStop?.(f);
+      report.stopped = { reason: "provider", failure: f };
+      break;
+    }
+  }
+  return report;
+}
+var BACKLOG_DAYS = 7, STUB_MAX_WORDS = 60, STUB_MODEL = "local-stub", UNPROVEN_DEFER_MS, MAX_CALL_FAILURES_IN_A_ROW = 2, SummaryBudgetExhausted, SummaryWorkChanged;
+var init_summarize = __esm(() => {
+  init_queries();
+  init_input();
+  init_schema();
+  init_validate();
+  UNPROVEN_DEFER_MS = 60 * 60000;
+  SummaryBudgetExhausted = class SummaryBudgetExhausted extends Error {
+  };
+  SummaryWorkChanged = class SummaryWorkChanged extends Error {
+  };
+});
+
+// src/recorder/group-notes.ts
+import { randomUUID } from "crypto";
+import { existsSync as existsSync5, linkSync, lstatSync as lstatSync2, mkdirSync as mkdirSync4, rmSync as rmSync4, writeFileSync } from "fs";
+import { join as join8 } from "path";
+function activation(file) {
+  const state = readJson(file);
+  const at = state?.activatedAt;
+  return typeof at === "number" && Number.isSafeInteger(at) && at >= 0 ? { activatedAt: at, ...state?.repaired === true && { repaired: true } } : null;
+}
+function activateGroupNotes(stateDir, now) {
+  const file = join8(stateDir, ACTIVATION_FILE);
+  if (!existsSync5(file)) {
+    mkdirSync4(stateDir, { recursive: true, mode: 448 });
+    const tmp = join8(stateDir, `.group-activation-${randomUUID()}`);
+    try {
+      writeFileSync(tmp, JSON.stringify({ activatedAt: now }) + `
+`, { flag: "wx", mode: 384, flush: true });
+      linkSync(tmp, file);
+    } catch (error) {
+      if (error.code !== "EEXIST")
+        throw error;
+    } finally {
+      rmSync4(tmp, { force: true });
+    }
+  }
+  const state = activation(file);
+  if (state !== null)
+    return state.activatedAt;
+  writeJsonAtomic2(file, { activatedAt: now, repaired: true });
+  return now;
+}
+function groupActivationWarning(stateDir) {
+  const file = join8(stateDir, ACTIVATION_FILE);
+  if (!existsSync5(file))
+    return null;
+  const state = activation(file);
+  if (state === null)
+    return "The whole-meeting notes activation file is unreadable or invalid.";
+  return state.repaired ? "The daemon repaired an invalid whole-meeting notes activation file." : null;
+}
+function notesPath(dir, membership) {
+  if (!/^[a-f0-9]{64}$/u.test(membership))
+    throw new Error("Invalid whole-meeting notes membership");
+  return join8(dir, `group-notes-${membership}.json`);
+}
+function storedGroupNotes(dir, membership) {
+  const state = (membership === undefined ? null : readJson(notesPath(dir, membership))) ?? readJson(join8(dir, GROUP_NOTES_FILE));
+  if (!state || typeof state.hash !== "string" || typeof state.revision !== "string" || state.membership !== undefined && state.membership !== membership || !Number.isSafeInteger(state.attempts) || state.attempts < 0 || state.nextAt !== undefined && !Number.isFinite(state.nextAt) || !["pending", "updating", "failed", "ready"].includes(state.state))
+    return null;
+  if (state.state === "ready" && !decodeSummary(state.notes))
+    return null;
+  return state;
+}
+function groupStateFor(saved, hash, membership, legacyHash) {
+  if (saved?.membership === membership) {
+    if (saved.hash === hash)
+      return { ...saved, membership };
+    return {
+      membership,
+      hash,
+      revision: saved.revision,
+      notes: saved.notes,
+      attempts: 0,
+      state: saved.notes || saved.state === "updating" ? "updating" : "pending",
+      automaticHash: saved.automaticHash,
+      requestedMembership: saved.requestedMembership
+    };
+  }
+  if (saved?.state === "ready" && saved.membership === undefined && saved.hash === legacyHash) {
+    return {
+      membership,
+      hash,
+      state: "ready",
+      revision: saved.revision,
+      notes: saved.notes,
+      attempts: 0,
+      model: saved.model,
+      at: saved.at
+    };
+  }
+  return { membership, hash, revision: "", notes: null, attempts: 0, state: "pending" };
+}
+function writeGroupNotes(dir, state) {
+  if (!lstatSync2(dir, { throwIfNoEntry: false })?.isDirectory())
+    throw new Error("Whole-meeting notes directory is unavailable");
+  writeJsonAtomic2(notesPath(dir, state.membership), state);
+}
+function requestGroupNotes(dir, state, membership) {
+  if (state.state === "ready" || state.requestedMembership === membership && state.state !== "failed")
+    return;
+  writeGroupNotes(dir, {
+    ...state,
+    state: state.state === "updating" ? "updating" : "pending",
+    attempts: 0,
+    requestedMembership: membership,
+    nextAt: undefined,
+    errorKind: undefined,
+    error: undefined
+  });
+}
+function markAutomaticGroupNotes(dir, state) {
+  if (state.state === "ready" || state.automaticHash !== undefined || state.requestedMembership !== undefined)
+    return;
+  writeGroupNotes(dir, { ...state, automaticHash: state.hash });
+}
+function groupHasTranscript(meeting) {
+  return !!meeting.parts && (meeting.status === "ready" || meeting.status === "failed" && meeting.turns > 0);
+}
+function groupNotesEligible(meeting, state, now) {
+  return state.requestedMembership === state.membership || state.automaticHash === state.hash && meeting.startedAt >= Date.parse(backlogCutoff(new Date(now)));
+}
+function groupDue(state, now) {
+  return state.state !== "ready" && state.attempts < MAX_SUMMARY_ATTEMPTS && (state.nextAt ?? 0) <= now;
+}
+function readGroupNotes(state, aiOff = false, eligible = true) {
+  let notesState = state.state;
+  if (state.state !== "ready" && aiOff)
+    notesState = "off";
+  else if ((state.state === "pending" || state.state === "updating") && !eligible)
+    notesState = "unwritten";
+  return { notesState, notes: state.state === "ready" ? state.notes : null };
+}
+var ACTIVATION_FILE = "group-notes-activation.json", GROUP_NOTES_FILE = "group-notes.json";
+var init_group_notes = __esm(() => {
+  init_queries();
+  init_summarize();
+  init_schema();
+  init_files();
+});
+
 // src/recorder/channel-captions.ts
 function deviceNames(events) {
   const channel = new Map, parents = new Map, tiles = new Map;
@@ -1730,9 +3489,9 @@ function captionClock(events) {
     if (items.length > 0)
       flushes.push({ t: e.t, d: Math.min(...items.map((i) => e.t - i.t)) });
   }
-  const clock = { moved: [], tagged };
+  const clock2 = { moved: [], tagged };
   if (flushes.length < CLOCK_FLUSHES)
-    return clock;
+    return clock2;
   flushes.sort((a, b) => a.t - b.t);
   const d = flushes.map((f) => f.d);
   const around = (xs, pick) => xs.map((_, i) => pick(xs.slice(Math.max(0, i - CLOCK_SPAN), i + CLOCK_SPAN + 1).sort((a, b) => a - b)));
@@ -1761,21 +3520,21 @@ function captionClock(events) {
   }
   for (const s of stretches)
     if (s.shiftMs !== 0)
-      clock.moved.push({ from: flushes[s.a].t, to: flushes[s.z - 1].t, shiftMs: s.shiftMs });
-  return clock;
+      clock2.moved.push({ from: flushes[s.a].t, to: flushes[s.z - 1].t, shiftMs: s.shiftMs });
+  return clock2;
 }
-function captionItems(events, clock = captionClock(events)) {
-  if (clock.moved.length === 0)
+function captionItems(events, clock2 = captionClock(events)) {
+  if (clock2.moved.length === 0)
     return storedCaptionItems(events);
   return events.filter((e) => e.name === "meet.captions").flatMap((e) => {
-    const shiftMs = shiftAt(clock, e.t);
-    return itemsOf(e).map((i) => shiftMs === 0 || clock.tagged && i.o !== 1 ? i : { ...i, t: i.t + shiftMs });
+    const shiftMs = shiftAt(clock2, e.t);
+    return itemsOf(e).map((i) => shiftMs === 0 || clock2.tagged && i.o !== 1 ? i : { ...i, t: i.t + shiftMs });
   });
 }
-function channelCaptions(events, callEndMs, selfName = null, clock = captionClock(events)) {
+function channelCaptions(events, callEndMs, selfName = null, clock2 = captionClock(events)) {
   const names = deviceNames(events);
   const self2 = selfDevices(events, selfName, names);
-  const items = captionItems(events, clock).sort((a, b) => a.t - b.t);
+  const items = captionItems(events, clock2).sort((a, b) => a.t - b.t);
   const texts = new Map;
   const caps = [], selfCaps = [], anonymousCaps = [];
   const anonymous = [];
@@ -1800,7 +3559,7 @@ function channelCaptions(events, callEndMs, selfName = null, clock = captionCloc
     (name === undefined ? anonymousCaps : own ? selfCaps : caps).push({ t: item.t, k: k2, s: name ?? item.d, p, a: item.x.slice(p) });
     texts.set(k2, item.x);
   }
-  return { caps, names, windows: liveWindows(events, callEndMs), unnamed, anonymous, anonymousCaps, self: [...self2], selfRevisions, selfCaps, clock };
+  return { caps, names, windows: liveWindows(events, callEndMs), unnamed, anonymous, anonymousCaps, self: [...self2], selfRevisions, selfCaps, clock: clock2 };
 }
 function liveWindows(events, callEndMs) {
   const out = [];
@@ -1844,7 +3603,7 @@ function merge(windows) {
 var isItem = (x) => {
   const i = x;
   return typeof i === "object" && i !== null && typeof i.d === "string" && typeof i.u === "number" && typeof i.v === "number" && typeof i.x === "string" && typeof i.t === "number" && typeof i.s === "string";
-}, DEVICE, SELF_LABEL2 = "self", itemsOf = (e) => (Array.isArray(e.data.items) ? e.data.items : []).filter(isItem), CLOCK_FLUSHES = 20, CLOCK_SPAN = 15, CLOCK_OUTLIERS = 3, CLOCK_DELIVERY_MS = 300, CLOCK_IN_STEP_MS, CLOCK_SLACK_MS = 500, shiftAt = (clock, t) => clock.moved.find((m) => t >= m.from && t <= m.to)?.shiftMs ?? 0, FLOW_GAP_MS = 20000;
+}, DEVICE, SELF_LABEL2 = "self", itemsOf = (e) => (Array.isArray(e.data.items) ? e.data.items : []).filter(isItem), CLOCK_FLUSHES = 20, CLOCK_SPAN = 15, CLOCK_OUTLIERS = 3, CLOCK_DELIVERY_MS = 300, CLOCK_IN_STEP_MS, CLOCK_SLACK_MS = 500, shiftAt = (clock2, t) => clock2.moved.find((m) => t >= m.from && t <= m.to)?.shiftMs ?? 0, FLOW_GAP_MS = 20000;
 var init_channel_captions = __esm(() => {
   init_labels();
   DEVICE = /^spaces\/[^/]+\/devices\/[^/]+$/u;
@@ -1966,6 +3725,9 @@ var init_chat = __esm(() => {
 });
 
 // src/recorder/parts.ts
+function recorderCallId(page, part) {
+  return part > 1 ? `meet:${page}-part${part}` : `meet:${page}`;
+}
 function joinCode(e) {
   const code = e.data?.code;
   return typeof code === "string" && code !== "" ? code : null;
@@ -2077,12 +3839,12 @@ function standingLeave(events) {
   }
   return left;
 }
-function otherMeeting(opts, join8) {
+function otherMeeting(opts, join9) {
   const all = [...opts.previousEvents, ...opts.lateEvents];
-  const from = join8?.t ?? opts.startedAt;
+  const from = join9?.t ?? opts.startedAt;
   const early = earlyOfMeeting(all, from);
-  const own = all.filter((e) => e !== join8 && !carried(e) && (e.t >= from || early.has(e)));
-  return join8 === undefined ? own : [join8, ...own];
+  const own = all.filter((e) => e !== join9 && !carried(e) && (e.t >= from || early.has(e)));
+  return join9 === undefined ? own : [join9, ...own];
 }
 var subscription = (e) => `${String(e.data.label)}#${String(e.data.id)}#${String(e.data.sub ?? "")}`, LIVE_STATES, carried = (e) => e.data?.carried === true, spaceOf = (device) => typeof device === "string" ? /^spaces\/([^/]+)\/devices\//u.exec(device)?.[1] ?? null : null, isLeave = (e) => e.name === "call.ended" || e.name === "capture.stopped";
 var init_parts = __esm(() => {
@@ -34112,8 +35874,8 @@ var init_provider = __esm(() => {
 
 // src/recorder/stt/cache.ts
 import { createHash as createHash4, randomBytes as randomBytes2 } from "crypto";
-import { mkdirSync as mkdirSync4, readFileSync as readFileSync6, renameSync as renameSync5, rmSync as rmSync4, writeFileSync } from "fs";
-import { join as join8 } from "path";
+import { mkdirSync as mkdirSync5, readFileSync as readFileSync6, renameSync as renameSync5, rmSync as rmSync5, writeFileSync as writeFileSync2 } from "fs";
+import { join as join9 } from "path";
 function sttCacheKey(language, audio, identity = LEGACY_STT_IDENTITY) {
   const hash = createHash4("sha256");
   if (identity !== LEGACY_STT_IDENTITY)
@@ -34124,7 +35886,7 @@ function sttCacheKey(language, audio, identity = LEGACY_STT_IDENTITY) {
 function readCached(cacheDir, key2) {
   let text;
   try {
-    text = readFileSync6(join8(cacheDir, `${key2}.json`), "utf8");
+    text = readFileSync6(join9(cacheDir, `${key2}.json`), "utf8");
   } catch {
     return null;
   }
@@ -34136,13 +35898,13 @@ function readCached(cacheDir, key2) {
   }
 }
 function writeCached(cacheDir, key2, response) {
-  mkdirSync4(cacheDir, { recursive: true });
-  const tmp = join8(cacheDir, `${key2}.${randomBytes2(4).toString("hex")}.tmp`);
+  mkdirSync5(cacheDir, { recursive: true });
+  const tmp = join9(cacheDir, `${key2}.${randomBytes2(4).toString("hex")}.tmp`);
   try {
-    writeFileSync(tmp, JSON.stringify(response));
-    renameSync5(tmp, join8(cacheDir, `${key2}.json`));
+    writeFileSync2(tmp, JSON.stringify(response));
+    renameSync5(tmp, join9(cacheDir, `${key2}.json`));
   } catch (error) {
-    rmSync4(tmp, { force: true });
+    rmSync5(tmp, { force: true });
     throw error;
   }
 }
@@ -34747,7 +36509,7 @@ function nameTurns(turns, aligned, phraseOf) {
         const spk = phraseOf.get(w) ?? turn.name;
         return spk !== null && isUnnamed(spk) ? null : spk;
       });
-      if (lab.every((l) => l === turn.name) || own.reduce((n, w) => n + wordCount(w.w), 0) !== wordCount(turn.text)) {
+      if (lab.every((l) => l === turn.name) || own.reduce((n, w) => n + wordCount2(w.w), 0) !== wordCount2(turn.text)) {
         out.push(turn);
         continue;
       }
@@ -34858,7 +36620,7 @@ function wordsOfText(text, words, wordOf) {
   }
   return at === want.length ? out : null;
 }
-var GHOST_SAME_MS = 5000, MIN_SIM = 0.6, wordWeight = (w) => Math.min(1, w.length / 5), ALIGN, NARROW, confident = (m) => m !== null && !m.self && m.sim === 1 && m.w.length >= 5 && m.alternatives.length === 0, NAMING, evidence = (m, opts) => m.line <= opts.shortLine ? m.sim : m.score, wordCount = (text) => normText(text).split(" ").filter(Boolean).length, ROOM, ownWord = (x, selfName) => x.match !== null && x.match.alternatives.length === 0 && x.match.spk === selfName;
+var GHOST_SAME_MS = 5000, MIN_SIM = 0.6, wordWeight = (w) => Math.min(1, w.length / 5), ALIGN, NARROW, confident = (m) => m !== null && !m.self && m.sim === 1 && m.w.length >= 5 && m.alternatives.length === 0, NAMING, evidence = (m, opts) => m.line <= opts.shortLine ? m.sim : m.score, wordCount2 = (text) => normText(text).split(" ").filter(Boolean).length, ROOM, ownWord = (x, selfName) => x.match !== null && x.match.alternatives.length === 0 && x.match.spk === selfName;
 var init_word_align = __esm(() => {
   init_attribution();
   init_map();
@@ -34868,73 +36630,11 @@ var init_word_align = __esm(() => {
   ROOM = { minPhrases: 3 };
 });
 
-// src/core/prompt.ts
-function languageName(language) {
-  const trimmed = language.trim();
-  const code = trimmed.toLowerCase().split(/[-_]/)[0] ?? "";
-  return LANGUAGE_NAMES[code] ?? trimmed;
-}
-function renderPromptTemplate(template, language) {
-  return template.replaceAll(OUTPUT_LANGUAGE_PLACEHOLDER, languageName(language));
-}
-var OUTPUT_LANGUAGE_PLACEHOLDER = "{{OUTPUT_LANGUAGE}}", UNASSIGNED_OWNER = "unassigned", LANGUAGE_NAMES;
-var init_prompt = __esm(() => {
-  LANGUAGE_NAMES = {
-    ar: "Arabic",
-    cs: "Czech",
-    de: "German",
-    en: "English",
-    es: "Spanish",
-    fr: "French",
-    he: "Hebrew",
-    hi: "Hindi",
-    it: "Italian",
-    ja: "Japanese",
-    ko: "Korean",
-    nl: "Dutch",
-    pl: "Polish",
-    pt: "Portuguese",
-    ro: "Romanian",
-    ru: "Russian",
-    sv: "Swedish",
-    tr: "Turkish",
-    uk: "Ukrainian",
-    zh: "Chinese"
-  };
-});
-
-// src/core/speakers.ts
-function placeholderSpeaker(n) {
-  return `Speaker ${n}`;
-}
-function isPlaceholderSpeaker(name) {
-  return typeof name === "string" && PLACEHOLDER.test(name);
-}
-function isPresentationSpeaker(name) {
-  return name === PRESENTATION_SPEAKER;
-}
-function placeholderSql(column) {
-  return `(${column} GLOB 'Speaker [0-9]*' AND substr(${column}, 9) NOT GLOB '*[^0-9]*')`;
-}
-function isPlaceholderOwner(owner) {
-  return typeof owner === "string" && (isPlaceholderSpeaker(owner.trim()) || isPresentationSpeaker(owner.trim()));
-}
-function taskOwner(owner) {
-  return typeof owner !== "string" || owner === "" || isPlaceholderOwner(owner) ? UNASSIGNED_OWNER : owner;
-}
-var PLACEHOLDER, PRESENTATION_SPEAKER = "Presentation", PLACEHOLDER_FILTER_NOTE, PLACEHOLDER_OWNER_NOTE;
-var init_speakers = __esm(() => {
-  init_prompt();
-  PLACEHOLDER = /^Speaker \d+$/u;
-  PLACEHOLDER_FILTER_NOTE = '"Speaker N" labels a voice the recorder could not name, numbered per call: it names nobody across calls, so it ' + "filters nothing; search by topic, title or participant instead";
-  PLACEHOLDER_OWNER_NOTE = '"Speaker N" labels a voice the recorder could not name, numbered per call: tasks such a voice took on are listed ' + `under owner "unassigned"; use get_call for one call's tasks`;
-});
-
 // src/recorder/pipeline.ts
-import { closeSync as closeSync5, existsSync as existsSync5, openSync as openSync5, readFileSync as readFileSync7, readSync as readSync2, readdirSync as readdirSync2, statSync as statSync3 } from "fs";
-import { join as join9 } from "path";
+import { closeSync as closeSync5, existsSync as existsSync6, openSync as openSync5, readFileSync as readFileSync7, readSync as readSync2, readdirSync as readdirSync2, statSync as statSync3 } from "fs";
+import { join as join10 } from "path";
 function readJsonLines(path) {
-  if (!existsSync5(path))
+  if (!existsSync6(path))
     return [];
   return readFileSync7(path, "utf8").split(`
 `).filter(Boolean).flatMap((line) => {
@@ -34950,7 +36650,7 @@ function loadStreams(dir) {
   for (const file of readdirSync2(dir).sort()) {
     if (!STREAM_INDEX.test(file))
       continue;
-    const batches = readJsonLines(join9(dir, file)).sort((a, b) => a.t0 - b.t0);
+    const batches = readJsonLines(join10(dir, file)).sort((a, b) => a.t0 - b.t0);
     if (batches.length === 0)
       continue;
     const activeWindows = new Set;
@@ -34971,7 +36671,7 @@ function partEvents(events, next) {
   const early = next.newMeeting ? earlyOfMeeting(events, next.from) : new Set;
   return events.filter((e) => !(e.t >= next.from) && !early.has(e));
 }
-function callEnd(events, streams, callStartMs, clock = captionClock(events)) {
+function callEnd(events, streams, callStartMs, clock2 = captionClock(events)) {
   const change = meetingChange(events);
   const until = change === null ? Infinity : change.t;
   const own = change === null ? events : events.filter((e) => !(e.t >= until));
@@ -35000,7 +36700,7 @@ function callEnd(events, streams, callStartMs, clock = captionClock(events)) {
   const leftAt = leave !== null && leave > callStartMs ? leave + LEAVE_TAIL_MS : Infinity;
   const bound = Math.min(leftAt, until);
   const inCall = (t) => t >= callStartMs && t <= bound;
-  const captions = captionItems(own, clock).map((i) => i.t).filter(inCall);
+  const captions = captionItems(own, clock2).map((i) => i.t).filter(inCall);
   const holes = (marks) => {
     marks.sort((a, b) => a[0] - b[0]);
     const out = [];
@@ -35043,11 +36743,11 @@ function callEnd(events, streams, callStartMs, clock = captionClock(events)) {
     }
   }
   const wentOn = ([a, z]) => {
-    const join10 = Math.min(Infinity, ...joins.filter((t) => t > a && inCall(t)));
-    const heard = captions.some((t) => t > a + SLEEP_EDGE_MS && t < join10) || remote.reduce((ms, r) => ms + (r.t0 >= z && r.t0 < join10 ? r.voicedMs : 0), 0) >= RESUMED_VOICE_MS;
+    const join11 = Math.min(Infinity, ...joins.filter((t) => t > a && inCall(t)));
+    const heard = captions.some((t) => t > a + SLEEP_EDGE_MS && t < join11) || remote.reduce((ms, r) => ms + (r.t0 >= z && r.t0 < join11 ? r.voicedMs : 0), 0) >= RESUMED_VOICE_MS;
     if (heard)
       return { at: a, from: z, byJoin: false };
-    return join10 < Infinity ? { at: a, from: join10, byJoin: true } : null;
+    return join11 < Infinity ? { at: a, from: join11, byJoin: true } : null;
   };
   const leftBefore = (a) => {
     let left = null;
@@ -35201,7 +36901,7 @@ function decodedBatch(stream, b) {
 }
 function prunedStreams(dir) {
   try {
-    const streams = JSON.parse(readFileSync7(join9(dir, PRUNED_FILE), "utf8")).streams;
+    const streams = JSON.parse(readFileSync7(join10(dir, PRUNED_FILE), "utf8")).streams;
     return new Set(Array.isArray(streams) ? streams.filter((s) => typeof s === "string") : []);
   } catch {
     return new Set;
@@ -35209,7 +36909,7 @@ function prunedStreams(dir) {
 }
 function openPcm(dir, key2) {
   try {
-    return openSync5(join9(dir, `${key2}.pcm`), "r");
+    return openSync5(join10(dir, `${key2}.pcm`), "r");
   } catch (error) {
     if (error.code === "ENOENT")
       throw missingAudio(key2);
@@ -35227,12 +36927,12 @@ function checkAudio(dir, streams, callStartMs, callEndMs) {
   for (const s of streams) {
     if (!needsAudio(s, callStartMs, total))
       continue;
-    const pcm = existsSync5(join9(dir, `${s.key}.pcm`)), flac = existsSync5(join9(dir, `${s.key}.flac`));
+    const pcm = existsSync6(join10(dir, `${s.key}.pcm`)), flac = existsSync6(join10(dir, `${s.key}.flac`));
     if (!pcm && !flac)
       throw missingAudio(s.key);
     if (!pcm || !flac)
       continue;
-    const size = statSync3(join9(dir, `${s.key}.pcm`)).size, extent = pcmExtent(s);
+    const size = statSync3(join10(dir, `${s.key}.pcm`)).size, extent = pcmExtent(s);
     if (size !== extent) {
       throw new Error(`audio of ${s.key} is ambiguous: there are both ${s.key}.pcm and ${s.key}.flac, and the .pcm has ${size} bytes where its index refers to ${extent}; move aside the one that is not this stream's audio`);
     }
@@ -35241,8 +36941,8 @@ function checkAudio(dir, streams, callStartMs, callEndMs) {
 async function readChannel(dir, streams, callStartMs, callEndMs, decode) {
   const out = new Int16Array(callSamples(callStartMs, callEndMs));
   for (const s of streams) {
-    const flac = needsAudio(s, callStartMs, out.length) && !existsSync5(join9(dir, `${s.key}.pcm`)) ? join9(dir, `${s.key}.flac`) : null;
-    if (flac !== null && !existsSync5(flac))
+    const flac = needsAudio(s, callStartMs, out.length) && !existsSync6(join10(dir, `${s.key}.pcm`)) ? join10(dir, `${s.key}.flac`) : null;
+    if (flac !== null && !existsSync6(flac))
       throw missingAudio(s.key);
     addStream(out, dir, s, callStartMs, flac === null ? undefined : await decode(flac));
   }
@@ -35267,7 +36967,7 @@ class SttPass {
   provider;
   constructor(dir, opts) {
     this.opts = opts;
-    this.cacheDir = join9(dir, "stt-cache");
+    this.cacheDir = join10(dir, "stt-cache");
     this.width = Math.max(1, opts.concurrency ?? POOL_WIDTH);
     const stt = opts.stt ?? DEFAULT_STT;
     this.identity = sttIdentity(stt);
@@ -35398,13 +37098,13 @@ function finishChannel(p, dropped) {
   return { channel, kind, segs: segs.filter((s) => !s.dropped), gaps, vad: vad.stats(), islands: p.islands, speechSeconds: p.speechSeconds, failed };
 }
 async function processCall(dir, opts) {
-  const recorded = opts.events ?? readJsonLines(join9(dir, "events.jsonl"));
+  const recorded = opts.events ?? readJsonLines(join10(dir, "events.jsonl"));
   const streams = loadStreams(dir);
   const joined = recorded.find((e) => e.name === "call.joined");
   const firstRemoteVoice = Math.min(...streams.filter((s) => isRemote(s) && s.activeWindows.size > 0).map((s) => Math.min(...s.activeWindows) * WINDOW_MS));
   const callStartMs = Math.floor(joined?.t ?? firstRemoteVoice);
-  const clock = captionClock(recorded);
-  const end = Number.isFinite(callStartMs) ? callEnd(recorded, streams, callStartMs, clock) : null;
+  const clock2 = captionClock(recorded);
+  const end = Number.isFinite(callStartMs) ? callEnd(recorded, streams, callStartMs, clock2) : null;
   const callEndMs = Math.ceil(end?.callEndMs ?? Math.max(...streams.map((s) => s.lastMs)));
   const next = end?.next ?? null;
   const noAudio = end !== null && !end.audio && callEndMs > callStartMs;
@@ -35492,8 +37192,8 @@ async function processCall(dir, opts) {
   debug.dropped = dropped;
   const selfName = joined?.data.selfName || opts.selfName || "Me";
   const screenCaps = events.filter((e) => e.name === "cap").map((e) => e.data).filter((c) => !/[a-z]{2,}_[a-z]{2,}/u.test(c.a) && !/^(\u0420\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044C|Admit)/u.test(c.a));
-  const channel = channelCaptions(events, callEndMs, selfName, clock);
-  for (const m of clock.moved.filter((x) => x.from < (next?.from ?? Infinity))) {
+  const channel = channelCaptions(events, callEndMs, selfName, clock2);
+  for (const m of clock2.moved.filter((x) => x.from < (next?.from ?? Infinity))) {
     opts.log?.(`captions: from ${iso(m.from)} to ${iso(m.to)} Meet's caption times are ${(Math.abs(m.shiftMs) / 1000).toFixed(1)} s off the page's arrival times (clock or delivery), moved onto the page's clock`);
   }
   const fromChannel = channel.caps.length > 0;
@@ -35642,11 +37342,11 @@ async function processCall(dir, opts) {
       self: channel.self,
       selfRevisions: channel.selfRevisions,
       selfUnnamed: [...ownUnnamed],
-      clock
+      clock: clock2
     }
   };
   const ownDevices = new Set(channel.self);
-  const captionOnly = inScript !== null && (noAudio || fromChannel && captionsInLanguage && ownDevices.size > 0) ? captionOnlyTurns(captionUtterances(captionItems(events, clock), (d) => {
+  const captionOnly = inScript !== null && (noAudio || fromChannel && captionsInLanguage && ownDevices.size > 0) ? captionOnlyTurns(captionUtterances(captionItems(events, clock2), (d) => {
     const name = channel.names.get(d);
     if (ownDevices.has(d) || name !== undefined && labels.has(stripMarks(name)))
       return noAudio ? selfName : null;
@@ -35824,7 +37524,7 @@ function validate(t) {
       throw new Error("speakerId missing from speakers");
   });
 }
-function toMarkdown(t, late = []) {
+function toMarkdown(t, late = [], breaks = []) {
   const mmss = (s) => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
   const lines = [`# ${t.title}`, "", `- Date: ${t.meetingDate}`, `- Participants: ${t.participants.map((p) => p.name).join(", ")}`];
   if (t.gaps.length > 0)
@@ -35832,13 +37532,20 @@ function toMarkdown(t, late = []) {
   if (late.length > 0)
     lines.push(`- Arrived after the transcript was made, not in it: ${late.map((g) => `${mmss(g.startTime)}\u2013${mmss(g.endTime)}`).join(", ")}`);
   lines.push("");
-  for (const b of speakerBlocks(t.turns))
+  let next = 0;
+  const addBreak = (marker) => lines.push(`[${mmss(marker.at)}] ${rejoinLabel(marker.gap)}`);
+  for (const b of speakerBlocks(t.turns, breaks)) {
+    while (next < breaks.length && breaks[next].at <= b.startTime)
+      addBreak(breaks[next++]);
     lines.push(`[${mmss(b.startTime)}] ${speakerLabel(b.speakerName, b.kind)}: ${oneLine(b.turns.map((x) => x.text).join(" "))}`);
+  }
+  while (next < breaks.length)
+    addBreak(breaks[next++]);
   return `${lines.join(`
 `)}
 `;
 }
-var STREAM_INDEX, SttIncomplete, MOSTLY_GAPS = 0.5, ACTIVE_RMS = 0.004, VOICE_RMS = 0.003, WINDOW_MS = 100, PAGE_GAP_MS, QUIET_END_MS = 60000, RESUMED_VOICE_MS = 3000, SLEEP_EDGE_MS = 60000, SPLIT_GAP_MS = 3600000, MAX_PART_MS, LEAVE_TAIL_MS = 5000, batchEndMs = (b) => b.t0 + b.samples / SR2 * 1000, isRemote = (s) => s.kind === "source" || s.kind === "mix", keyNumber = (key2) => Number(/(\d+)$/u.exec(key2)?.[1] ?? 0), byKey = (a, b) => keyNumber(a.key) - keyNumber(b.key) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0), MIX_SLACK = 2, MIX_ONLY_WINDOWS = 600, MIN_ACTIVE_WINDOWS = 3, callSamples = (callStartMs, callEndMs) => Math.max(0, Math.round((callEndMs - callStartMs) / 1000 * SR2)), missingAudio = (key2) => new Error(`audio of ${key2} is missing: pruned or deleted`), PRUNED_FILE = "audio-pruned.json", hasStreamAudio = (dir, key2) => existsSync5(join9(dir, `${key2}.pcm`)) || existsSync5(join9(dir, `${key2}.flac`)), needsAudio = (s, callStartMs, total) => s.batches.some((b) => {
+var STREAM_INDEX, SttIncomplete, MOSTLY_GAPS = 0.5, ACTIVE_RMS = 0.004, VOICE_RMS = 0.003, WINDOW_MS = 100, PAGE_GAP_MS, QUIET_END_MS = 60000, RESUMED_VOICE_MS = 3000, SLEEP_EDGE_MS = 60000, SPLIT_GAP_MS = 3600000, MAX_PART_MS, LEAVE_TAIL_MS = 5000, batchEndMs = (b) => b.t0 + b.samples / SR2 * 1000, isRemote = (s) => s.kind === "source" || s.kind === "mix", keyNumber = (key2) => Number(/(\d+)$/u.exec(key2)?.[1] ?? 0), byKey = (a, b) => keyNumber(a.key) - keyNumber(b.key) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0), MIX_SLACK = 2, MIX_ONLY_WINDOWS = 600, MIN_ACTIVE_WINDOWS = 3, callSamples = (callStartMs, callEndMs) => Math.max(0, Math.round((callEndMs - callStartMs) / 1000 * SR2)), missingAudio = (key2) => new Error(`audio of ${key2} is missing: pruned or deleted`), PRUNED_FILE = "audio-pruned.json", hasStreamAudio = (dir, key2) => existsSync6(join10(dir, `${key2}.pcm`)) || existsSync6(join10(dir, `${key2}.flac`)), needsAudio = (s, callStartMs, total) => s.batches.some((b) => {
   const { from, to } = placeBatch(b, callStartMs, total);
   return !b.zero && from < to;
 }), POOL_WIDTH = 8, VAD_CHUNK, turn = () => new Promise((resolve2) => setImmediate(resolve2)), FILLER_LANGUAGE_MS = 30000, FILLER_LANGUAGE_WORDS = 6, round3 = (n) => Math.round(n * 1000) / 1000;
@@ -35876,13 +37583,97 @@ var init_pipeline = __esm(() => {
   VAD_CHUNK = 30 * SR2;
 });
 
-// src/recorder/transcript-file.ts
-import { readFileSync as readFileSync8 } from "fs";
-import { basename as basename3, join as join10 } from "path";
-function writeTranscript(dir, transcript) {
-  writeFileAtomic2(join10(dir, "transcript.json"), `${JSON.stringify(transcript, null, 2)}
+// src/recorder/recording-id.ts
+import { createHash as createHash5, randomUUID as randomUUID2 } from "crypto";
+import { closeSync as closeSync6, lstatSync as lstatSync3, mkdtempSync, openSync as openSync6, readSync as readSync3, renameSync as renameSync6, rmSync as rmSync6 } from "fs";
+import { dirname as dirname4, join as join11 } from "path";
+import { StringDecoder } from "string_decoder";
+function recordingMembership(identities) {
+  return { count: identities.length, digest: createHash5("sha256").update(JSON.stringify(identities)).digest("hex") };
+}
+function createRecordingDirectory(dir) {
+  const stage = mkdtempSync(join11(dirname4(dir), ".recording-"));
+  try {
+    writeJsonAtomic2(join11(stage, RECORDING_ID_FILE), { id: randomUUID2() });
+    renameSync6(stage, dir);
+  } catch (error) {
+    try {
+      rmSync6(stage, { recursive: true, force: true });
+    } catch {}
+    throw error;
+  }
+}
+function legacyEvents(path) {
+  if (!lstatSync3(path, { throwIfNoEntry: false })?.isFile())
+    return;
+  const fd = openSync6(path, "r");
+  let first;
+  try {
+    const chunk = Buffer.allocUnsafe(8192);
+    const decoder = new StringDecoder("utf8");
+    let tail = "";
+    for (;; ) {
+      const size = readSync3(fd, chunk, 0, chunk.length, null);
+      const lines = (tail + (size ? decoder.write(chunk.subarray(0, size)) : decoder.end())).split(`
 `);
-  writeFileAtomic2(join10(dir, "transcript.md"), toMarkdown(transcript));
+      tail = size ? lines.pop() : "";
+      for (const line of lines) {
+        if (first !== undefined && !line.includes('"call.joined"'))
+          continue;
+        try {
+          const event = JSON.parse(line);
+          if (typeof event?.name !== "string" || typeof event.t !== "number")
+            continue;
+          first ??= line;
+          if (event.name === "call.joined")
+            return [first, line];
+        } catch {}
+      }
+      if (!size)
+        return first === undefined ? undefined : [first];
+    }
+  } finally {
+    closeSync6(fd);
+  }
+}
+function legacyIdentity(data) {
+  return "legacy:" + createHash5("sha256").update(JSON.stringify(data)).digest("hex");
+}
+function recordingIdentity(dir) {
+  if (!lstatSync3(dir, { throwIfNoEntry: false })?.isDirectory())
+    return null;
+  const marker = join11(dir, RECORDING_ID_FILE);
+  const stat = lstatSync3(marker, { throwIfNoEntry: false });
+  if (stat) {
+    const id = stat.isFile() ? readJson(marker)?.id : undefined;
+    return typeof id === "string" && UUID.test(id) ? id : null;
+  }
+  const events = legacyEvents(join11(dir, "events.jsonl"));
+  if (events !== undefined)
+    return legacyIdentity(["events", events]);
+  const path = join11(dir, "transcript.json");
+  if (lstatSync3(path, { throwIfNoEntry: false })?.isFile()) {
+    const transcript = readJson(path);
+    if (typeof transcript?.id === "string" && typeof transcript.meetingDate === "string") {
+      return legacyIdentity(["transcript", transcript.id, transcript.meetingDate, transcript.turns]);
+    }
+  }
+  return null;
+}
+var UUID, isRecordingIdentity = (value) => typeof value === "string" && (UUID.test(value) || /^legacy:[a-f0-9]{64}$/u.test(value));
+var init_recording_id = __esm(() => {
+  init_files();
+  init_wire_contract();
+  UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
+});
+
+// src/recorder/transcript-file.ts
+import { existsSync as existsSync7, lstatSync as lstatSync4, readdirSync as readdirSync3, readFileSync as readFileSync8, rmSync as rmSync7 } from "fs";
+import { basename as basename3, join as join12 } from "path";
+function writeTranscript(dir, transcript) {
+  writeFileAtomic2(join12(dir, "transcript.json"), `${JSON.stringify(transcript, null, 2)}
+`);
+  writeFileAtomic2(join12(dir, "transcript.md"), toMarkdown(transcript));
 }
 function parseTranscript(text) {
   let value;
@@ -35907,7 +37698,7 @@ function parseTranscript(text) {
 function readTranscriptFile(dir) {
   let text;
   try {
-    text = readFileSync8(join10(dir, "transcript.json"), "utf8");
+    text = readFileSync8(join12(dir, "transcript.json"), "utf8");
   } catch (error) {
     if (error?.code === "ENOENT")
       return null;
@@ -35916,26 +37707,54 @@ function readTranscriptFile(dir) {
   return { text, transcript: parseTranscript(text) };
 }
 function setTitle(dir, title, onRetitled) {
-  if (!CALL_ID.test(basename3(dir)))
+  if (!CALL_ID.test(basename3(dir)) || !lstatSync4(dir, { throwIfNoEntry: false })?.isDirectory())
     return false;
-  const done = readJson(join10(dir, "done.json"));
-  const transcript = readJson(join10(dir, "transcript.json"));
+  const done = readJson(join12(dir, "done.json"));
+  const transcript = readJson(join12(dir, "transcript.json"));
   if (done?.status !== "published" || transcript === null || typeof transcript !== "object")
     return false;
-  if (transcript.title !== title) {
+  const pending = join12(dir, PENDING_TITLE);
+  if (transcript.title !== title || existsSync7(pending)) {
+    writeJsonAtomic2(pending, { title });
     transcript.title = title;
     writeTranscript(dir, transcript);
+    rmSync7(pending);
   }
   try {
     onRetitled?.(dir, title);
   } catch {}
   return true;
 }
+function recoverTitles(callsDir, log2) {
+  try {
+    if (!existsSync7(callsDir))
+      return;
+    for (const entry of readdirSync3(callsDir, { withFileTypes: true })) {
+      const id = entry.name;
+      if (!entry.isDirectory() || !CALL_ID.test(id))
+        continue;
+      const dir = join12(callsDir, id);
+      const pending = join12(dir, PENDING_TITLE);
+      if (!existsSync7(pending))
+        continue;
+      try {
+        const title = callTitle(readJson(pending)?.title);
+        if (title === null || !setTitle(dir, title))
+          throw new Error("Cannot read the requested title or published transcript");
+      } catch (error) {
+        log2(`could not recover title of ${id}: ${String(error)}`);
+      }
+    }
+  } catch (error) {
+    log2(`could not check pending renames in ${callsDir}: ${String(error)}`);
+  }
+}
 var TRANSCRIPT_SCHEMA = "google-meet-catcher/transcript@1", TranscriptInvalid;
 var init_transcript_file = __esm(() => {
   init_shared();
   init_files();
   init_pipeline();
+  init_wire_contract();
   TranscriptInvalid = class TranscriptInvalid extends Error {
   };
 });
@@ -35943,24 +37762,25 @@ var init_transcript_file = __esm(() => {
 // src/recorder/ingest.ts
 import {
   appendFileSync,
-  closeSync as closeSync6,
+  closeSync as closeSync7,
   copyFileSync,
-  existsSync as existsSync6,
-  linkSync,
-  mkdirSync as mkdirSync5,
-  openSync as openSync6,
-  readSync as readSync3,
-  readdirSync as readdirSync3,
-  renameSync as renameSync6,
-  rmSync as rmSync5,
+  existsSync as existsSync8,
+  linkSync as linkSync2,
+  lstatSync as lstatSync5,
+  mkdirSync as mkdirSync6,
+  openSync as openSync7,
+  readSync as readSync4,
+  readdirSync as readdirSync4,
+  renameSync as renameSync7,
+  rmSync as rmSync8,
   statSync as statSync4,
   truncateSync,
-  writeFileSync as writeFileSync2,
+  writeFileSync as writeFileSync3,
   writeSync as writeSync4
 } from "fs";
-import { basename as basename4, dirname as dirname4, join as join11 } from "path";
+import { basename as basename4, dirname as dirname5, join as join13 } from "path";
 function coveredStreams(dir) {
-  const covered = readJson(join11(dir, "debug.json"))?.coveredStreams;
+  const covered = readJson(join13(dir, "debug.json"))?.coveredStreams;
   return new Set(Array.isArray(covered) ? covered.filter((key2) => typeof key2 === "string") : []);
 }
 function backlogLevel(b, received, endedT) {
@@ -36007,62 +37827,62 @@ function pcmProblem(meta, bodyLength) {
 }
 function truncateBack(path, size) {
   try {
-    if (existsSync6(path))
+    if (existsSync8(path))
       truncateSync(path, size);
   } catch {}
 }
 function copyStream(from, to, key2, lines) {
-  const pcm = join11(from, `${key2}.pcm`);
-  const flac = join11(from, `${key2}.flac`);
+  const pcm = join13(from, `${key2}.pcm`);
+  const flac = join13(from, `${key2}.flac`);
   let out = lines;
-  if (existsSync6(pcm)) {
+  if (existsSync8(pcm)) {
     out = [];
-    const src = openSync6(pcm, "r");
-    const dst = openSync6(join11(to, `${key2}.pcm`), "w");
+    const src = openSync7(pcm, "r");
+    const dst = openSync7(join13(to, `${key2}.pcm`), "w");
     try {
       let size = 0;
       for (const b of lines) {
         const bytes = b.zero ? 0 : b.samples * 2;
         if (bytes > 0) {
           const buf = Buffer.alloc(bytes);
-          readSync3(src, buf, 0, bytes, b.offset);
+          readSync4(src, buf, 0, bytes, b.offset);
           writeSync4(dst, buf, 0, bytes);
         }
         out.push({ ...b, offset: size });
         size += bytes;
       }
     } finally {
-      closeSync6(src);
-      closeSync6(dst);
+      closeSync7(src);
+      closeSync7(dst);
     }
-  } else if (existsSync6(flac)) {
+  } else if (existsSync8(flac)) {
     try {
-      linkSync(flac, join11(to, `${key2}.flac`));
+      linkSync2(flac, join13(to, `${key2}.flac`));
     } catch {
-      copyFileSync(flac, join11(to, `${key2}.flac`));
+      copyFileSync(flac, join13(to, `${key2}.flac`));
     }
   }
-  writeFileSync2(join11(to, `${key2}.jsonl`), `${out.map((b) => JSON.stringify(b)).join(`
+  writeFileSync3(join13(to, `${key2}.jsonl`), `${out.map((b) => JSON.stringify(b)).join(`
 `)}
 `);
 }
 function handOver(from, to, own, key2, lines, mine) {
-  const pcm = join11(from, `${key2}.pcm`);
-  if (!existsSync6(pcm))
+  const pcm = join13(from, `${key2}.pcm`);
+  if (!existsSync8(pcm))
     return false;
   try {
-    linkSync(pcm, join11(to, `${key2}.pcm`));
+    linkSync2(pcm, join13(to, `${key2}.pcm`));
   } catch {
     return false;
   }
-  writeFileSync2(join11(to, `${key2}.jsonl`), `${lines.map((b) => JSON.stringify(b)).join(`
+  writeFileSync3(join13(to, `${key2}.jsonl`), `${lines.map((b) => JSON.stringify(b)).join(`
 `)}
 `);
-  mkdirSync5(own, { recursive: true });
+  mkdirSync6(own, { recursive: true });
   if (mine.length > 0)
     copyStream(from, own, key2, mine);
   else
-    writeFileSync2(join11(own, `${key2}.jsonl`), "");
+    writeFileSync3(join13(own, `${key2}.jsonl`), "");
   return true;
 }
 
@@ -36073,6 +37893,7 @@ class Ingest {
   heard = new Map;
   stored = new Map;
   deleted = new Map;
+  removalNames = new Set;
   constructor(o) {
     this.o = o;
   }
@@ -36093,8 +37914,8 @@ class Ingest {
       const last = Math.max(state.lastVoice, this.heard.get(page) ?? 0);
       if (now - last >= openCapMs)
         continue;
-      const dir = join11(this.o.callsDir, page);
-      if (!existsSync6(dir) || this.isDone(page) || existsSync6(join11(dir, "attempts.json")))
+      const dir = join13(this.o.callsDir, page);
+      if (!existsSync8(dir) || this.isDone(page) || existsSync8(join13(dir, "attempts.json")))
         continue;
       pages.add(page);
     }
@@ -36104,7 +37925,7 @@ class Ingest {
     this.activity.delete(page);
     this.heard.delete(page);
     this.stored.delete(page);
-    const dir = join11(this.o.callsDir, page);
+    const dir = join13(this.o.callsDir, page);
     for (const key2 of [...this.seen.keys()])
       if (key2.startsWith(`${dir}/`))
         this.seen.delete(key2);
@@ -36113,13 +37934,24 @@ class Ingest {
     for (const [name, time] of this.deleted)
       if (time < at - 24 * 3600000)
         this.deleted.delete(name);
-    this.deleted.set(page, at);
+    this.deleted.set(page, Math.max(at, this.deleted.get(page) ?? -Infinity));
+  }
+  reserveRemovalNames(names) {
+    this.removalNames = names;
+  }
+  occupied(name) {
+    return this.removalNames.has(name) || lstatSync5(join13(this.o.callsDir, name), { throwIfNoEntry: false }) !== undefined;
+  }
+  canWrite(page) {
+    if (this.removalNames.has(page))
+      return false;
+    return lstatSync5(join13(this.o.callsDir, page), { throwIfNoEntry: false })?.isDirectory() !== false;
   }
   liveState(page) {
     const known = this.activity.get(page);
     if (known !== undefined)
       return known;
-    return existsSync6(join11(this.o.callsDir, page)) ? this.activityOf(page) : this.stateOf(page);
+    return existsSync8(join13(this.o.callsDir, page)) ? this.activityOf(page) : this.stateOf(page);
   }
   stateOf(page) {
     let state = this.activity.get(page);
@@ -36130,42 +37962,42 @@ class Ingest {
     return state;
   }
   isDone(page) {
-    return existsSync6(join11(this.o.callsDir, page, "done.json"));
+    return existsSync8(join13(this.o.callsDir, page, "done.json"));
   }
   isClosed(page) {
-    const dir = join11(this.o.callsDir, page);
-    return CLOSED_BY.some((file) => existsSync6(join11(dir, file)));
+    const dir = join13(this.o.callsDir, page);
+    return CLOSED_BY.some((file) => existsSync8(join13(dir, file)));
   }
   sealed(page, key2) {
-    const dir = join11(this.o.callsDir, page);
-    return existsSync6(join11(dir, `${key2}.flac`)) || !existsSync6(join11(dir, `${key2}.pcm`)) && hasLines(join11(dir, `${key2}.jsonl`));
+    const dir = join13(this.o.callsDir, page);
+    return existsSync8(join13(dir, `${key2}.flac`)) || !existsSync8(join13(dir, `${key2}.pcm`)) && hasLines(join13(dir, `${key2}.jsonl`));
   }
   reopen(page, startedAt, joined) {
-    const dir = join11(this.o.callsDir, page);
-    const redo = !existsSync6(join11(dir, "done.json"));
+    const dir = join13(this.o.callsDir, page);
+    const redo = !existsSync8(join13(dir, "done.json"));
     let n = 1;
-    while (existsSync6(`${dir}~${n}`))
+    while (this.occupied(`${page}~${n}`))
       n++;
     const previous = `${dir}~${n}`;
-    const numbers = readJson(join11(dir, "part.json"));
+    const numbers = readJson(join13(dir, "part.json"));
     const { part, meetingPart, newMeeting, seed } = continuation({
       previousPart: numbers?.part ?? 1,
       previousMeetingPart: numbers?.meetingPart,
-      previousStatus: readJson(join11(dir, "done.json"))?.status ?? null,
-      previousEvents: readLines(join11(dir, "events.jsonl")),
-      lateEvents: readLines(join11(dir, "late-events.jsonl")),
+      previousStatus: readJson(join13(dir, "done.json"))?.status ?? null,
+      previousEvents: readLines(join13(dir, "events.jsonl")),
+      lateEvents: readLines(join13(dir, "late-events.jsonl")),
       startedAt,
       byJoin: joined !== null,
       ...joined === null ? {} : { joinCode: joined.code }
     });
-    renameSync6(dir, previous);
+    renameSync7(dir, previous);
     for (const key2 of [...this.seen.keys()])
       if (key2.startsWith(`${dir}/`))
         this.seen.delete(key2);
-    mkdirSync5(dir, { recursive: true });
-    writeJsonAtomic2(join11(dir, "part.json"), partFile(part, meetingPart, `${page}~${n}`));
+    createRecordingDirectory(dir);
+    writeJsonAtomic2(join13(dir, "part.json"), partFile(part, meetingPart, `${page}~${n}`));
     if (seed.length > 0)
-      writeFileSync2(join11(dir, "events.jsonl"), `${seed.map((e) => JSON.stringify(e)).join(`
+      writeFileSync3(join13(dir, "events.jsonl"), `${seed.map((e) => JSON.stringify(e)).join(`
 `)}
 `);
     this.activity.set(page, { lastVoice: Date.now(), endedAt: null });
@@ -36174,17 +38006,17 @@ class Ingest {
       this.o.log(`${page}~${n} has no done.json (being finished again by hand, or a stream's audio is gone): it is kept as it is and not finished by itself`);
   }
   prepareNext(page, next, previous) {
-    const dir = join11(this.o.callsDir, page);
-    const to = join11(dir, NEXT_PART_DIR);
-    const own = join11(dir, OWN_PART_DIR);
+    const dir = join13(this.o.callsDir, page);
+    const to = join13(dir, NEXT_PART_DIR);
+    const own = join13(dir, OWN_PART_DIR);
     for (const path of [to, own])
-      rmSync5(path, { recursive: true, force: true });
-    mkdirSync5(to);
+      rmSync8(path, { recursive: true, force: true });
+    createRecordingDirectory(to);
     try {
       let n = 1;
-      while (existsSync6(`${dir}~${n}`))
+      while (this.occupied(`${page}~${n}`))
         n++;
-      const events = readLines(join11(dir, "events.jsonl"));
+      const events = readLines(join13(dir, "events.jsonl"));
       const after = (e) => typeof e.t === "number" && e.t >= next.from;
       const { part, meetingPart, seed } = continuation({
         previousPart: previous.part,
@@ -36195,17 +38027,17 @@ class Ingest {
         startedAt: next.from,
         byJoin: next.byJoin
       });
-      writeJsonAtomic2(join11(to, "part.json"), partFile(part, meetingPart, `${page}~${n}`));
+      writeJsonAtomic2(join13(to, "part.json"), partFile(part, meetingPart, `${page}~${n}`));
       if (seed.length > 0)
-        writeFileSync2(join11(to, "events.jsonl"), `${seed.map((e) => JSON.stringify(e)).join(`
+        writeFileSync3(join13(to, "events.jsonl"), `${seed.map((e) => JSON.stringify(e)).join(`
 `)}
 `);
-      const keep = existsSync6(join11(dir, "keep-audio"));
-      for (const file of readdirSync3(dir)) {
+      const keep = existsSync8(join13(dir, "keep-audio"));
+      for (const file of readdirSync4(dir)) {
         if (!STREAM_INDEX.test(file))
           continue;
         const key2 = file.slice(0, -".jsonl".length);
-        const all = readLines(join11(dir, file));
+        const all = readLines(join13(dir, file));
         const lines = all.filter((b) => batchEnd(b) > next.from);
         if (lines.length === 0)
           continue;
@@ -36221,9 +38053,9 @@ class Ingest {
     }
   }
   discardNext(prepared) {
-    for (const path of [prepared.dir, join11(dirname4(prepared.dir), OWN_PART_DIR)]) {
+    for (const path of [prepared.dir, join13(dirname5(prepared.dir), OWN_PART_DIR)]) {
       try {
-        rmSync5(path, { recursive: true, force: true });
+        rmSync8(path, { recursive: true, force: true });
       } catch (error) {
         this.o.log(`could not remove ${path}: ${String(error)}`);
       }
@@ -36232,29 +38064,31 @@ class Ingest {
   continueWith(prepared) {
     const previous = this.takeNext(prepared.page, prepared.part, prepared.meetingPart);
     if (previous === null)
-      return join11(this.o.callsDir, prepared.page);
+      return join13(this.o.callsDir, prepared.page);
     const iso = (t) => new Date(t).toISOString();
     const other = prepared.next.newMeeting ? ", another meeting joined in the same tab," : "";
     this.o.log(`${prepared.page} goes on as part ${prepared.part}${other} from ${iso(prepared.next.from)} (the part before, ended at ${iso(prepared.next.at)}, kept as ${basename4(previous)})`);
     return previous;
   }
   takeNext(page, part, meetingPart) {
-    const dir = join11(this.o.callsDir, page);
+    const dir = join13(this.o.callsDir, page);
+    if (!this.canWrite(page) || !lstatSync5(join13(dir, NEXT_PART_DIR), { throwIfNoEntry: false })?.isDirectory())
+      return null;
     let n = 1;
-    while (existsSync6(`${dir}~${n}`))
+    while (this.occupied(`${page}~${n}`))
       n++;
     const previous = `${dir}~${n}`;
     try {
-      renameSync6(dir, previous);
+      renameSync7(dir, previous);
     } catch (error) {
-      this.o.log(`could not go on with ${page} as part ${part}: ${String(error)}; it is kept in ${join11(dir, NEXT_PART_DIR)}`);
+      this.o.log(`could not go on with ${page} as part ${part}: ${String(error)}; it is kept in ${join13(dir, NEXT_PART_DIR)}`);
       return null;
     }
     try {
-      renameSync6(join11(previous, NEXT_PART_DIR), dir);
-      writeJsonAtomic2(join11(dir, "part.json"), partFile(part, meetingPart, `${page}~${n}`));
+      renameSync7(join13(previous, NEXT_PART_DIR), dir);
+      writeJsonAtomic2(join13(dir, "part.json"), partFile(part, meetingPart, `${page}~${n}`));
     } catch (error) {
-      this.o.log(`could not go on with ${page} as part ${part}: ${String(error)}; it is kept in ${join11(previous, NEXT_PART_DIR)}`);
+      this.o.log(`could not go on with ${page} as part ${part}: ${String(error)}; it is kept in ${join13(previous, NEXT_PART_DIR)}`);
     }
     this.keepOwn(previous);
     for (const key2 of [...this.seen.keys()])
@@ -36262,7 +38096,7 @@ class Ingest {
         this.seen.delete(key2);
     this.activity.delete(page);
     try {
-      if (existsSync6(dir))
+      if (existsSync8(dir))
         this.activityOf(page);
     } catch (error) {
       this.o.log(`could not read the activity of ${page}: ${String(error)}`);
@@ -36270,27 +38104,27 @@ class Ingest {
     return previous;
   }
   keepOwn(dir) {
-    const own = join11(dir, OWN_PART_DIR);
-    if (!existsSync6(own))
-      return;
+    const own = join13(dir, OWN_PART_DIR);
     try {
-      for (const file of readdirSync3(own)) {
+      if (!lstatSync5(own, { throwIfNoEntry: false })?.isDirectory())
+        return;
+      for (const file of readdirSync4(own)) {
         if (!STREAM_INDEX.test(file))
           continue;
         const key2 = file.slice(0, -".jsonl".length);
-        const shared = join11(dir, `${key2}.pcm`);
-        if (!existsSync6(shared))
+        const shared = join13(dir, `${key2}.pcm`);
+        if (!existsSync8(shared))
           continue;
-        if (hasLines(join11(own, file))) {
-          if (existsSync6(join11(own, `${key2}.pcm`)))
-            renameSync6(join11(own, `${key2}.pcm`), shared);
-          renameSync6(join11(own, file), join11(dir, file));
+        if (hasLines(join13(own, file))) {
+          if (existsSync8(join13(own, `${key2}.pcm`)))
+            renameSync7(join13(own, `${key2}.pcm`), shared);
+          renameSync7(join13(own, file), join13(dir, file));
         } else {
-          rmSync5(join11(dir, file), { force: true });
-          rmSync5(shared, { force: true });
+          rmSync8(join13(dir, file), { force: true });
+          rmSync8(shared, { force: true });
         }
       }
-      rmSync5(own, { recursive: true, force: true });
+      rmSync8(own, { recursive: true, force: true });
     } catch (error) {
       this.o.log(`${basename4(dir)} could not keep its own copy of the audio its next part took (${OWN_PART_DIR}): ${String(error)}; it shares that audio until the next start`);
     }
@@ -36298,34 +38132,36 @@ class Ingest {
   recover() {
     let names;
     try {
-      names = readdirSync3(this.o.callsDir);
+      names = readdirSync4(this.o.callsDir);
     } catch {
       return;
     }
     const suffix = (name) => Number(/~(\d+)$/u.exec(name)?.[1] ?? Infinity);
     for (const name of names.sort((a, b) => suffix(b) - suffix(a))) {
-      const dir = join11(this.o.callsDir, name);
+      const dir = join13(this.o.callsDir, name);
       const page = name.replace(/~\d+$/u, "");
-      if (name !== page && ID.test(page))
-        this.keepOwn(dir);
       try {
-        if (!ID.test(page) || !existsSync6(join11(dir, NEXT_PART_DIR)))
+        if (!ID.test(page) || !this.canWrite(name) || !this.canWrite(page))
           continue;
-        const numbers = readJson(join11(dir, NEXT_PART_DIR, "part.json"));
+        if (name !== page)
+          this.keepOwn(dir);
+        if (!lstatSync5(join13(dir, NEXT_PART_DIR), { throwIfNoEntry: false })?.isDirectory())
+          continue;
+        const numbers = readJson(join13(dir, NEXT_PART_DIR, "part.json"));
         const part = numbers?.part;
         if (typeof part !== "number")
           continue;
         const meetingPart = typeof numbers?.meetingPart === "number" ? numbers.meetingPart : undefined;
         if (name === page) {
-          const status = readJson(join11(dir, "done.json"))?.status;
+          const status = readJson(join13(dir, "done.json"))?.status;
           if (status !== "published" && status !== "empty")
             continue;
           const previous = this.takeNext(page, part, meetingPart);
           if (previous !== null)
             this.o.log(`${page} goes on as part ${part}, which a finish cut short left in its ${NEXT_PART_DIR} (the part before kept as ${basename4(previous)})`);
-        } else if (!existsSync6(join11(this.o.callsDir, page))) {
-          renameSync6(join11(dir, NEXT_PART_DIR), join11(this.o.callsDir, page));
-          writeJsonAtomic2(join11(this.o.callsDir, page, "part.json"), partFile(part, meetingPart, name));
+        } else if (!existsSync8(join13(this.o.callsDir, page))) {
+          renameSync7(join13(dir, NEXT_PART_DIR), join13(this.o.callsDir, page));
+          writeJsonAtomic2(join13(this.o.callsDir, page, "part.json"), partFile(part, meetingPart, name));
           this.o.log(`${page} goes on as part ${part}, which a finish cut short left in ${name}/${NEXT_PART_DIR}`);
         } else {
           this.o.log(`${name} holds a next part a finish cut short left (${NEXT_PART_DIR}), but ${page} goes on without it: it is kept there`);
@@ -36338,11 +38174,11 @@ class Ingest {
   goesOn(page, state) {
     if (state.endedAt !== null || state.otherMeeting != null)
       return;
-    const path = join11(this.o.callsDir, page, "attempts.json");
-    if (!existsSync6(path))
+    const path = join13(this.o.callsDir, page, "attempts.json");
+    if (!existsSync8(path))
       return;
     try {
-      rmSync5(path, { force: true });
+      rmSync8(path, { force: true });
       this.o.log(`${page} speaks again after a finish that failed: the call goes on, its retry wait is dropped`);
     } catch (error) {
       this.o.log(`could not drop the retry wait of ${page}: ${String(error)}`);
@@ -36350,32 +38186,35 @@ class Ingest {
   }
   lastJoin(dir) {
     let t = null;
-    for (const e of readLines(join11(dir, "events.jsonl")))
+    for (const e of readLines(join13(dir, "events.jsonl")))
       if (e.name === "call.joined" && typeof e.t === "number")
         t = e.t;
     return t;
   }
   callDir(page) {
-    const dir = join11(this.o.callsDir, page);
-    mkdirSync5(dir, { recursive: true });
+    const dir = join13(this.o.callsDir, page);
+    if (!existsSync8(dir)) {
+      mkdirSync6(this.o.callsDir, { recursive: true });
+      createRecordingDirectory(dir);
+    }
     return dir;
   }
   seqsOf(dir, key2) {
     const id = `${dir}/${key2}`;
     let seqs = this.seen.get(id);
     if (seqs === undefined) {
-      seqs = new Set(readLines(join11(dir, `${key2}.jsonl`)).map((b) => b.seq));
+      seqs = new Set(readLines(join13(dir, `${key2}.jsonl`)).map((b) => b.seq));
       this.seen.set(id, seqs);
     }
     return seqs;
   }
   closedBounds(dir) {
-    const debug = readJson(join11(dir, "debug.json"));
+    const debug = readJson(join13(dir, "debug.json"));
     const known = (value) => typeof value === "number" && Number.isFinite(value) ? value : null;
     const start = known(debug?.callStartMs);
     const end = known(debug?.callEndMs);
     let ended = null;
-    for (const e of readLines(join11(dir, "events.jsonl"))) {
+    for (const e of readLines(join13(dir, "events.jsonl"))) {
       if ((e.name === "call.ended" || e.name === "capture.stopped") && typeof e.t === "number")
         ended = e.t;
       else if (e.name === "call.joined")
@@ -36387,13 +38226,13 @@ class Ingest {
     const id = `${dir}/${LATE_AUDIO}:${key2}`;
     let seqs = this.seen.get(id);
     if (seqs === undefined) {
-      seqs = new Set(readLines(join11(dir, LATE_AUDIO)).flatMap((l) => l.key === key2 && typeof l.seq === "number" ? [l.seq] : []));
+      seqs = new Set(readLines(join13(dir, LATE_AUDIO)).flatMap((l) => l.key === key2 && typeof l.seq === "number" ? [l.seq] : []));
       this.seen.set(id, seqs);
     }
     return seqs;
   }
   lateForClosed(meta) {
-    const dir = join11(this.o.callsDir, meta.page);
+    const dir = join13(this.o.callsDir, meta.page);
     if (this.seqsOf(dir, meta.key).has(meta.seq))
       return new Response("dup");
     const { start, end } = this.closedBounds(dir);
@@ -36413,7 +38252,7 @@ class Ingest {
       return ignored();
     const { key: key2, kind, seq, t0, samples, sampleRate } = meta;
     try {
-      appendFileSync(join11(dir, LATE_AUDIO), `${JSON.stringify({ key: key2, kind, seq, t0, samples, sampleRate, received: Date.now() })}
+      appendFileSync(join13(dir, LATE_AUDIO), `${JSON.stringify({ key: key2, kind, seq, t0, samples, sampleRate, received: Date.now() })}
 `);
       noted.add(seq);
     } catch (error) {
@@ -36426,14 +38265,14 @@ class Ingest {
     const times = captionTimes(event);
     if (times.length === 0)
       return null;
-    const dir = join11(this.o.callsDir, event.page);
+    const dir = join13(this.o.callsDir, event.page);
     const end = this.closedBounds(dir).end;
     const after = end === null ? [] : times.filter((t) => t > end);
-    if (after.length === 0 || readJson(join11(dir, "done.json"))?.status === "not_joined")
+    if (after.length === 0 || readJson(join13(dir, "done.json"))?.status === "not_joined")
       return null;
     let joined = false;
     let left = false;
-    for (const e of [...readLines(join11(dir, "events.jsonl")), ...readLines(join11(dir, "late-events.jsonl"))]) {
+    for (const e of [...readLines(join13(dir, "events.jsonl")), ...readLines(join13(dir, "late-events.jsonl"))]) {
       if (e.name === "call.joined")
         [joined, left] = [true, false];
       else if (e.name === "call.ended" || e.name === "capture.stopped")
@@ -36446,11 +38285,13 @@ class Ingest {
     if (problem !== null)
       return new Response(problem, { status: 400 });
     const meta = raw;
+    if (!this.canWrite(meta.page))
+      return new Response("recording directory is unavailable", { status: 503 });
     if (meta.t0 < (this.deleted.get(meta.page) ?? -Infinity))
       return new Response("ignored: call deleted");
     const rms = meta.rms.filter((r) => typeof r === "number");
     const voiced2 = rms.some((r) => r > VOICE_RMS);
-    if (!voiced2 && this.deleted.has(meta.page) && !existsSync6(join11(this.o.callsDir, meta.page)))
+    if (!voiced2 && this.deleted.has(meta.page) && !existsSync8(join13(this.o.callsDir, meta.page)))
       return new Response("ignored: call deleted");
     this.heard.set(meta.page, Date.now());
     const closed = this.isClosed(meta.page) || this.sealed(meta.page, meta.key);
@@ -36468,8 +38309,8 @@ class Ingest {
     if (seqs.has(meta.seq))
       return new Response("dup");
     const zero = body.length === 0 || isSilent(body);
-    const pcmPath = join11(dir, `${meta.key}.pcm`);
-    const indexPath = join11(dir, `${meta.key}.jsonl`);
+    const pcmPath = join13(dir, `${meta.key}.pcm`);
+    const indexPath = join13(dir, `${meta.key}.jsonl`);
     const offset = sizeOf(pcmPath);
     const indexSize = sizeOf(indexPath);
     const { zero: _client, ...fields } = meta;
@@ -36508,6 +38349,8 @@ class Ingest {
     return this.recordEvent(event);
   }
   recordEvent(event) {
+    if (!this.canWrite(event.page))
+      return new Response("recording directory is unavailable", { status: 503 });
     if (event.t < (this.deleted.get(event.page) ?? -Infinity))
       return new Response("ignored: call deleted");
     if (this.o.disk.critical())
@@ -36515,7 +38358,7 @@ class Ingest {
     this.heard.set(event.page, Date.now());
     if (event.name === "call.joined") {
       if (this.isClosed(event.page)) {
-        const lastJoin = this.lastJoin(join11(this.o.callsDir, event.page));
+        const lastJoin = this.lastJoin(join13(this.o.callsDir, event.page));
         if (lastJoin !== null && event.t <= lastJoin) {
           this.o.log(`evt ${event.page} call.joined ignored: not later than the finished part's own join`);
           return new Response("ignored: joined before the finished part");
@@ -36525,19 +38368,19 @@ class Ingest {
     } else if (this.isDone(event.page)) {
       if (event.name === "call.title") {
         const title = callTitle(event.data?.title);
-        if (title !== null && setTitle(join11(this.o.callsDir, event.page), title, this.o.onRetitled))
+        if (title !== null && setTitle(join13(this.o.callsDir, event.page), title, this.o.onRetitled))
           this.o.log(`renamed ${event.page}: ${title}`);
       }
       const startedAt = this.reopenedByCaptions(event);
       if (startedAt === null) {
-        appendFileSync(join11(this.o.callsDir, event.page, "late-events.jsonl"), `${JSON.stringify({ ...event, received: Date.now() })}
+        appendFileSync(join13(this.o.callsDir, event.page, "late-events.jsonl"), `${JSON.stringify({ ...event, received: Date.now() })}
 `);
         return new Response("ok");
       }
       this.reopen(event.page, startedAt, null);
     }
     const received = Date.now();
-    appendFileSync(join11(this.callDir(event.page), "events.jsonl"), `${JSON.stringify({ ...event, received })}
+    appendFileSync(join13(this.callDir(event.page), "events.jsonl"), `${JSON.stringify({ ...event, received })}
 `);
     const state = this.liveState(event.page);
     const spoken = captionTimes(event);
@@ -36559,7 +38402,7 @@ class Ingest {
       state.endedT = null;
       state.joined = true;
       if (state.otherMeeting == null) {
-        const change = meetingChange(readLines(join11(this.o.callsDir, event.page, "events.jsonl")));
+        const change = meetingChange(readLines(join13(this.o.callsDir, event.page, "events.jsonl")));
         if (change !== null) {
           state.otherMeeting = change.received ?? received;
           this.o.log(`${event.page} joined another meeting (${joinCode(change) ?? "?"}) in the same tab: the call before it is finished, and this meeting becomes a part of its own`);
@@ -36574,14 +38417,14 @@ class Ingest {
     const known = this.activity.get(page);
     if (known !== undefined)
       return known;
-    const dir = join11(this.o.callsDir, page);
+    const dir = join13(this.o.callsDir, page);
     let endedAt = null;
     let endedT = null;
     let joined = false;
     let lastVoice = 0;
     let inCallAt = 0;
     let lastBatch = 0;
-    const events = readLines(join11(dir, "events.jsonl"));
+    const events = readLines(join13(dir, "events.jsonl"));
     for (const e of events) {
       const inCall = inCallReport(e, e.received ?? Infinity);
       if (inCall !== null)
@@ -36601,10 +38444,10 @@ class Ingest {
     const change = meetingChange(events);
     const otherMeeting2 = change === null ? null : change.received ?? 0;
     const state = { lastVoice: 0, endedAt, endedT, lastBacklog: 0, lastDeepBacklog: 0, joined, inCallAt, otherMeeting: otherMeeting2 };
-    for (const file of readdirSync3(dir)) {
+    for (const file of readdirSync4(dir)) {
       if (!STREAM_INDEX.test(file))
         continue;
-      for (const b of readLines(join11(dir, file))) {
+      for (const b of readLines(join13(dir, file))) {
         const received = b.received ?? 0;
         lastBatch = Math.max(lastBatch, received);
         if (b.rms.some((r) => r > VOICE_RMS))
@@ -36656,6 +38499,7 @@ var init_ingest = __esm(() => {
   init_files();
   init_parts();
   init_pipeline();
+  init_recording_id();
   init_transcript_file();
   ID = /^[a-z0-9-]{1,80}$/;
   KINDS = new Set(["self", "source", "mix"]);
@@ -36665,15 +38509,180 @@ var init_ingest = __esm(() => {
   QUIET_EVENTS = new Set(["cap", "graph.connect", "dc.sample", "meet.captions", "meet.chat", "chat"]);
 });
 
-// src/recorder/calls.ts
-import { closeSync as closeSync7, existsSync as existsSync7, openSync as openSync7, readFileSync as readFileSync9, readSync as readSync4, readdirSync as readdirSync4, statSync as statSync5 } from "fs";
-import { dirname as dirname5, join as join12 } from "path";
-function readJson2(path) {
-  try {
-    return JSON.parse(readFileSync9(path, "utf8"));
-  } catch {
-    return null;
+// src/recorder/meeting-groups.ts
+function membershipGuard(members) {
+  const identities = members.map((member) => recordingIdentities.get(member));
+  return identities.every(isRecordingIdentity) ? recordingMembership(identities) : undefined;
+}
+function guardFor(summary) {
+  return summary.parts ? summary.guard : membershipGuard([summary]);
+}
+function matchesMembership(expected, actual) {
+  return expected.count === actual?.count && expected.digest === actual.digest;
+}
+function boundaryMatches(boundary, previous) {
+  const identity = previous && recordingIdentities.get(previous);
+  return identity !== undefined && boundary?.previousKey === identity;
+}
+function aggregate(members, mergePrevious, mergePreviousGuard) {
+  const first = members[0];
+  const previous = mergePrevious === undefined ? {} : { mergePrevious, mergePreviousGuard };
+  if (members.length === 1)
+    return Object.assign(first, previous);
+  const leastFinished = members.reduce((a, b) => priority[a.status] >= priority[b.status] ? a : b);
+  return {
+    ...first,
+    ...previous,
+    guard: membershipGuard(members),
+    parts: members.map((m) => m.id),
+    endedAt: members.at(-1).endedAt,
+    participants: [...new Set(members.flatMap((m) => m.participants))],
+    turns: members.reduce((n, m) => n + m.turns, 0),
+    durationMs: members.reduce((n, m) => n + (m.durationMs ?? 0), 0),
+    status: leastFinished.status,
+    error: leastFinished.error,
+    nextAttemptAt: leastFinished.nextAttemptAt
+  };
+}
+function groupRecordings(recordings, gapMinutes) {
+  recordings.sort((a, b) => a.summary.startedAt - b.summary.startedAt || a.summary.id.localeCompare(b.summary.id));
+  const explicitLinks = new Map;
+  for (const { boundary } of recordings) {
+    const linked = boundary?.mergedMembers;
+    if (!Array.isArray(linked) || !linked.every(isRecordingIdentity))
+      continue;
+    for (let i = 1;i < linked.length; i++)
+      explicitLinks.set(linked[i], linked[i - 1]);
   }
+  const groups = [];
+  let members = [];
+  let mergePrevious;
+  let mergePreviousGuard;
+  let groupOnly = false;
+  const finishGroup = () => {
+    if (members.length > 1 || members.length === 1 && !groupOnly) {
+      groups.push(aggregate(members, mergePrevious, mergePreviousGuard));
+    }
+  };
+  let canGroupPrevious = false;
+  let gapFrom = null;
+  for (const { summary, boundary, canGroup, groupOnly: hiddenAlone } of recordings) {
+    const prev = members.at(-1);
+    const adjacent = canGroupPrevious && canGroup && !!summary.code && prev?.code === summary.code && prev.endedAt !== null && prev.endedAt <= summary.startedAt;
+    const action = boundaryMatches(boundary, prev) ? boundary?.action : undefined;
+    const automatic = gapMinutes > 0 && gapFrom !== null && summary.startedAt - gapFrom <= gapMinutes * 60000;
+    const identity = recordingIdentities.get(summary);
+    const previousIdentity = prev && recordingIdentities.get(prev);
+    const linked = identity !== undefined && previousIdentity !== undefined && explicitLinks.get(identity) === previousIdentity;
+    if (adjacent && action !== "split" && (action === "merge" || linked || automatic)) {
+      members.push(summary);
+      if (action === "merge")
+        gapFrom = summary.endedAt;
+    } else {
+      const visiblePrevious = members.length > 1 || !groupOnly;
+      finishGroup();
+      mergePrevious = adjacent && visiblePrevious ? prev.id : undefined;
+      mergePreviousGuard = mergePrevious !== undefined ? membershipGuard(members) : undefined;
+      members = [summary];
+      groupOnly = hiddenAlone ?? false;
+      gapFrom = summary.endedAt;
+    }
+    if (summary.status !== "empty")
+      gapFrom = summary.endedAt;
+    canGroupPrevious = canGroup;
+  }
+  finishGroup();
+  return groups;
+}
+function shifted(item, offset) {
+  return { ...item, startTime: item.startTime + offset, endTime: item.endTime + offset };
+}
+function mergedDetail(summary, members) {
+  const breaks = [];
+  const lateAudio = [];
+  const turns = [];
+  const gaps = [];
+  const speakers = new Map;
+  let unknownCount = 0;
+  let template = null;
+  for (const [i, member] of members.entries()) {
+    const offset = (member.summary.startedAt - summary.startedAt) / 1000;
+    if (i > 0)
+      breaks.push({ at: offset, gap: (member.summary.startedAt - members[i - 1].summary.endedAt) / 1000 });
+    for (const span of member.lateAudio ?? [])
+      lateAudio.push(shifted(span, offset));
+    if (!member.transcript) {
+      if (member.summary.status === "failed" && member.summary.endedAt !== null) {
+        gaps.push({ channel: "recording", startTime: offset, endTime: (member.summary.endedAt - summary.startedAt) / 1000, reason: "recording failed" });
+      }
+      continue;
+    }
+    template ??= member.transcript;
+    const transcriptStart = Date.parse(member.transcript.meetingDate);
+    const transcriptOffset = Number.isFinite(transcriptStart) ? (transcriptStart - summary.startedAt) / 1000 : offset;
+    for (const gap of member.transcript.gaps ?? [])
+      gaps.push(shifted(gap, transcriptOffset));
+    const placeholders = new Map;
+    for (const turn2 of member.transcript.turns) {
+      let name = turn2.speakerName;
+      if (isPlaceholderSpeaker(name)) {
+        if (!placeholders.has(name))
+          placeholders.set(name, placeholderSpeaker(++unknownCount));
+        name = placeholders.get(name);
+      }
+      if (!speakers.has(name))
+        speakers.set(name, speakers.size);
+      turns.push({ ...shifted(turn2, transcriptOffset), index: turns.length, speakerId: speakers.get(name), speakerName: name });
+    }
+  }
+  const complete = !members.some((m) => m.summary.status === "ready" && !m.transcript);
+  const transcript = template && complete ? {
+    ...template,
+    id: summary.id,
+    title: summary.title,
+    meetingDate: new Date(summary.startedAt).toISOString(),
+    duration: (summary.durationMs ?? 0) / 60000,
+    language: members[0]?.transcript?.language ?? summary.language,
+    participants: summary.participants.map((name) => ({ name, email: null })),
+    speakers: [...speakers].map(([name, id]) => ({ name, id })),
+    turns,
+    gaps
+  } : null;
+  return { summary, transcript, breaks, ...lateAudio.length ? { lateAudio } : {} };
+}
+var recordingIdentities, priority;
+var init_meeting_groups = __esm(() => {
+  init_speakers();
+  init_recording_id();
+  init_wire_contract();
+  recordingIdentities = new WeakMap;
+  priority = {
+    empty: 0,
+    ready: 1,
+    failed: 2,
+    retrying: 3,
+    processing: 4,
+    recording: 5
+  };
+});
+
+// src/recorder/calls.ts
+import { createHash as createHash6 } from "crypto";
+import { closeSync as closeSync8, existsSync as existsSync9, lstatSync as lstatSync6, openSync as openSync8, readFileSync as readFileSync9, readSync as readSync5, readdirSync as readdirSync5, statSync as statSync5 } from "fs";
+import { dirname as dirname6, join as join14 } from "path";
+function partOf(callsDir, name, names) {
+  const own = readJson(join14(callsDir, name, "part.json"))?.part;
+  if (typeof own === "number" && Number.isInteger(own) && own >= 1)
+    return own;
+  const page = pageOf(name);
+  const siblings = names.filter((n) => pageOf(n) === page).sort((a, b) => partSuffix(a) - partSuffix(b));
+  const at = siblings.indexOf(name);
+  if (at <= 0)
+    return 1;
+  const previous = siblings[at - 1];
+  const previousPart = partOf(callsDir, previous, siblings.slice(0, at));
+  const previousStatus = readJson(join14(callsDir, previous, "done.json"))?.status;
+  return previousStatus === "not_joined" || previousStatus === "empty" ? previousPart : previousPart + 1;
 }
 function readEvents(path) {
   let text;
@@ -36689,36 +38698,36 @@ function readEvents(path) {
       continue;
     try {
       const e = JSON.parse(line);
-      if (typeof e.t === "number" && WANTED.has(e.name) && typeof e.data === "object" && e.data !== null)
+      if (Number.isFinite(e.t) && WANTED.has(e.name) && typeof e.data === "object" && e.data !== null)
         out.push(e);
     } catch {}
   }
   return out;
 }
 function edgeLines(path) {
-  const fd = openSync7(path, "r");
+  const fd = openSync8(path, "r");
   try {
     const size = statSync5(path).size;
     const span = Math.min(size, 65536);
     const head = Buffer.alloc(span);
-    readSync4(fd, head, 0, span, 0);
+    readSync5(fd, head, 0, span, 0);
     const tail = Buffer.alloc(span);
-    readSync4(fd, tail, 0, span, size - span);
+    readSync5(fd, tail, 0, span, size - span);
     const lines = tail.toString("utf8").split(`
 `).filter(Boolean);
     return [head.toString("utf8").split(`
 `)[0] ?? "", lines.at(-1) ?? ""];
   } finally {
-    closeSync7(fd);
+    closeSync8(fd);
   }
 }
 function audioSpan(dir) {
   let first = Infinity;
   let last = -Infinity;
-  for (const file of readdirSync4(dir)) {
+  for (const file of readdirSync5(dir)) {
     if (!STREAM_INDEX.test(file))
       continue;
-    const [head, tail] = edgeLines(join12(dir, file)).map(batchOf);
+    const [head, tail] = edgeLines(join14(dir, file)).map(batchOf);
     if (head)
       first = Math.min(first, head.t0);
     if (tail)
@@ -36726,17 +38735,28 @@ function audioSpan(dir) {
   }
   return { first: Number.isFinite(first) ? first : null, last: Number.isFinite(last) ? Math.round(last) : null };
 }
-function readBase(dir, id, selfName) {
-  const done = readJson2(join12(dir, "done.json"));
+function digest(value) {
+  return createHash6("sha256").update(JSON.stringify(value)).digest("hex");
+}
+function readBase(dir, id, selfName, identity) {
+  const done = readJson(join14(dir, "done.json"));
   const published = done?.status === "published";
-  const recorded = readEvents(join12(dir, "events.jsonl"));
+  const recorded = readEvents(join14(dir, "events.jsonl"));
   const change = meetingChange(recorded);
   const early = change === null ? new Set : earlyOfMeeting(recorded, change.t);
   const events = change === null ? recorded : recorded.filter((e) => !(e.t >= change.t) && !early.has(e));
   const joined = events.find((e) => e.name === "call.joined");
-  const listable = (joined !== undefined || published) && done?.status !== "not_joined" && !(done?.status === "empty" && EARLIER_PART.test(id));
-  const transcript = published ? readJson2(join12(dir, "transcript.json")) : null;
-  const code = (typeof joined?.data.code === "string" ? joined.data.code : null) ?? meetingCodeOf(events);
+  const joinedSelfName = typeof joined?.data.selfName === "string" ? joined.data.selfName : undefined;
+  const boundary = readJson(join14(dir, GROUP_BOUNDARY));
+  const left = events.some((e) => e.t >= (joined?.t ?? Infinity) && (e.name === "call.ended" || e.name === "capture.stopped"));
+  const groupOnly = done?.status === "empty" && EARLIER_PART.test(id) && !boundary;
+  const listable = (joined !== undefined || published) && done?.status !== "not_joined" && (!groupOnly || left);
+  const transcript = published ? readJson(join14(dir, "transcript.json")) : null;
+  const notesDigest = transcript && Array.isArray(transcript.turns) ? digest([
+    transcript.turns.map((t) => [t?.speakerName, t?.text, t?.startTime, t?.endTime, t?.via]),
+    Array.isArray(transcript.gaps) ? transcript.gaps.map((g) => [g?.startTime, g?.endTime, g?.reason]) : undefined
+  ]) : null;
+  const code = (typeof joined?.data.code === "string" ? joined.data.code : null) ?? meetingCodeOf(events) ?? (transcript?.meetingLink ? meetingCodeOf([{ data: { url: transcript.meetingLink } }]) : null);
   let endedAt = null;
   for (const e of events) {
     if (e.name === "call.joined")
@@ -36747,49 +38767,58 @@ function readBase(dir, id, selfName) {
   if (change !== null && endedAt === null)
     endedAt = change.t;
   const span = listable && (done !== null || joined === undefined) ? audioSpan(dir) : { first: null, last: null };
-  const startedAt = joined?.t ?? span.first ?? statSync5(dir).mtimeMs;
-  const debug = done !== null ? readJson2(join12(dir, "debug.json")) : null;
+  const debug = done !== null ? readJson(join14(dir, "debug.json")) : null;
+  const transcriptStart = Date.parse(transcript?.meetingDate ?? "");
+  const startedAt = joined?.t ?? (Number.isFinite(transcriptStart) ? transcriptStart : undefined) ?? (Number.isFinite(debug?.callStartMs) ? debug.callStartMs : undefined) ?? span.first ?? statSync5(join14(dir, done !== null ? "done.json" : ".")).mtimeMs;
+  const legacyStart = Math.round(joined?.t ?? span.first ?? debug?.callStartMs ?? startedAt);
   const pipelineEnd = Number.isFinite(debug?.callEndMs) ? debug.callEndMs : null;
   const by = debug?.callEnd?.by;
   const cut = by === "page_gap" || by === "max_part" || by === "last_activity";
   if (done !== null && cut && pipelineEnd !== null)
     endedAt = pipelineEnd;
   if (done !== null && endedAt === null)
-    endedAt = pipelineEnd ?? span.last ?? statSync5(join12(dir, "done.json")).mtimeMs;
-  const late = done !== null ? readEvents(join12(dir, "late-events.jsonl")) : [];
-  const title = transcript?.title ?? latestCallTitle([...events, ...late]) ?? cleanTitle(typeof joined?.data.title === "string" ? joined.data.title : "", code);
+    endedAt = pipelineEnd ?? span.last ?? statSync5(join14(dir, "done.json")).mtimeMs;
+  const late = done !== null ? readEvents(join14(dir, "late-events.jsonl")) : [];
+  const title = (typeof transcript?.title === "string" ? transcript.title : undefined) ?? latestCallTitle([...events, ...late]) ?? cleanTitle(typeof joined?.data.title === "string" ? joined.data.title : "", code);
   const language = transcript !== null ? callLanguage(transcript.language) : latestCallLanguage(events);
   let participants;
   if (transcript !== null)
-    participants = transcript.participants.map((p) => p.name);
+    participants = (Array.isArray(transcript.participants) ? transcript.participants : []).map((p) => p?.name).filter((name) => typeof name === "string");
   else {
-    const self2 = typeof joined?.data.selfName === "string" && joined.data.selfName || selfName || null;
+    const self2 = joinedSelfName || selfName || null;
     const rosters = events.filter((e) => e.name === "roster").map((e) => Array.isArray(e.data.names) ? e.data.names.filter((n) => typeof n === "string") : []);
     const devices = events.filter((e) => e.name === "meet.device" && typeof e.data.name === "string").map((e) => e.data.name);
     participants = rosterRemotes([...rosters, devices], self2, new Set);
   }
   const exactMs = transcript === null ? null : Number.isFinite(debug?.callStartMs) && Number.isFinite(debug?.callEndMs) ? debug.callEndMs - debug.callStartMs : transcript.duration * 60000;
   return {
+    identity,
+    legacyStart,
+    notesDigest,
     listable,
+    groupOnly,
     done,
-    retry: done === null ? readJson2(join12(dir, "attempts.json")) : null,
-    exactMs,
+    retry: done === null ? readJson(join14(dir, "attempts.json")) : null,
+    exactMs: Number.isFinite(exactMs) ? exactMs : null,
     dbId: dbIdOf(dir),
+    boundary,
     summary: {
       id,
-      part: readJson2(join12(dir, "part.json"))?.part ?? 1,
+      part: readJson(join14(dir, "part.json"))?.part ?? 1,
       title,
       code,
       startedAt: Math.round(startedAt),
       endedAt: endedAt === null ? null : Math.round(endedAt),
       participants,
-      turns: transcript?.turns.length ?? 0,
+      turns: Array.isArray(transcript?.turns) ? transcript.turns.length : 0,
       ...language !== null && language !== DEFAULT_LANGUAGE ? { language } : {}
     }
   };
 }
 function withStatus(base, rt) {
   const s = { ...base.summary, status: "recording", durationMs: null };
+  if (base.identity)
+    recordingIdentities.set(s, base.identity);
   const id = s.id;
   if (base.done !== null) {
     s.status = DONE_STATUS[base.done.status ?? ""] ?? "failed";
@@ -36813,7 +38842,7 @@ function withStatus(base, rt) {
 function fingerprint(dir, selfName) {
   return [...FILES.map((file) => {
     try {
-      const s = statSync5(join12(dir, file));
+      const s = statSync5(join14(dir, file));
       return `${s.ino}:${s.size}:${s.mtimeMs}`;
     } catch {
       return "-";
@@ -36823,17 +38852,18 @@ function fingerprint(dir, selfName) {
 function baseOf(callsDir, id, selfName) {
   if (callId(id) === null)
     return null;
-  const dir = join12(callsDir, id);
+  const dir = join14(callsDir, id);
   try {
-    if (!statSync5(dir).isDirectory())
+    if (!lstatSync6(dir).isDirectory())
       return null;
   } catch {
     return null;
   }
-  const key2 = fingerprint(dir, selfName);
+  const identity = recordingIdentity(dir);
+  const key2 = `${identity ?? ""}|${fingerprint(dir, selfName)}`;
   let entry = cache.get(dir);
   if (entry?.key !== key2) {
-    entry = { key: key2, base: readBase(dir, id, selfName) };
+    entry = { key: key2, base: readBase(dir, id, selfName, identity) };
     cache.set(dir, entry);
   }
   return entry.base;
@@ -36843,48 +38873,122 @@ function callSummary(callsDir, id, rt) {
   return base !== null && base.listable ? withStatus(base, rt) : null;
 }
 function titleTime(callsDir, id, now) {
-  const change = meetingChange(readEvents(join12(callsDir, id, "events.jsonl")));
+  const change = meetingChange(readEvents(join14(callsDir, id, "events.jsonl")));
   return change === null ? now : Math.min(now, change.t - 1);
 }
 function listCalls(callsDir, limit, rt, hidden) {
-  if (!existsSync7(callsDir))
+  if (!existsSync9(callsDir))
     return [];
-  const calls = [];
-  const present = new Set;
+  const recordings = [];
+  const names = readdirSync5(callsDir).filter((id) => callId(id) !== null);
+  const read2 = recordingListing(callsDir, rt, hidden);
+  for (const id of names) {
+    const entry = read2(id);
+    if (entry?.listable && !entry.hidden)
+      recordings.push(entry.recording);
+  }
+  const present = new Set(names.map((id) => join14(callsDir, id)));
+  for (const dir of cache.keys())
+    if (dirname6(dir) === callsDir && !present.has(dir))
+      cache.delete(dir);
+  const summaries = rt.perRecording ? recordings.filter((r) => !r.groupOnly).map((r) => r.summary) : groupRecordings(recordings, rt.mergeGapMinutes ?? DEFAULTS.mergeGapMinutes);
+  return summaries.sort((a, b) => b.startedAt - a.startedAt || a.id.localeCompare(b.id)).slice(0, Math.max(0, limit));
+}
+function recordingListing(callsDir, rt, hidden) {
   let hiddenIds = null;
   try {
     hiddenIds = hidden?.() ?? null;
   } catch {}
-  for (const id of readdirSync4(callsDir)) {
-    if (callId(id) === null)
-      continue;
-    present.add(join12(callsDir, id));
+  return (id) => {
     try {
       const base = baseOf(callsDir, id, rt.selfName);
-      if (base === null || !base.listable)
-        continue;
-      if (base.dbId !== null && hiddenIds?.has(base.dbId) === true)
-        continue;
-      calls.push(withStatus(base, rt));
-    } catch {}
+      if (base === null)
+        return null;
+      const recording = {
+        summary: withStatus(base, rt),
+        boundary: base.boundary,
+        groupOnly: base.groupOnly,
+        canGroup: !hidden || hiddenIds !== null || base.dbId === null
+      };
+      return {
+        recording,
+        listable: base.listable,
+        hidden: base.dbId !== null && hiddenIds?.has(base.dbId) === true
+      };
+    } catch {
+      return null;
+    }
+  };
+}
+function meetingSummary(callsDir, id, rt, hidden) {
+  if (callId(id) === null)
+    return null;
+  if (!rt.perRecording) {
+    const meeting = listCalls(callsDir, Infinity, rt, hidden).find((s) => s.id === id || s.parts?.includes(id));
+    if (meeting)
+      return meeting;
   }
-  for (const dir of cache.keys())
-    if (dirname5(dir) === callsDir && !present.has(dir))
-      cache.delete(dir);
-  return calls.sort((a, b) => b.startedAt - a.startedAt || a.id.localeCompare(b.id)).slice(0, Math.max(0, limit));
+  const base = baseOf(callsDir, id, rt.selfName);
+  return base?.listable && !base.groupOnly ? withStatus(base, rt) : null;
+}
+function groupNotesFor(callsDir, summary, rt) {
+  const membership = summary.guard?.digest;
+  if (!membership)
+    throw new Error("Cannot identify the meeting's recordings.");
+  const members = (summary.parts ?? [summary.id]).map((id) => baseOf(callsDir, id, rt.selfName));
+  const memberInput = (base, key2) => {
+    if (!base)
+      return null;
+    if (recordingSkipped(callsDir, base.summary.id))
+      return [key2, "skipped"];
+    return [
+      key2,
+      base.done?.status,
+      base.notesDigest,
+      null,
+      base.done?.status === "failed" ? base.summary.endedAt : undefined
+    ];
+  };
+  const hash = digest(members.map((base) => memberInput(base, base?.identity)));
+  const dir = join14(callsDir, summary.id);
+  const saved = storedGroupNotes(dir, membership);
+  if (saved?.membership === membership)
+    return groupStateFor(saved, hash, membership);
+  if (!members.every((base) => base?.identity?.startsWith("legacy:")))
+    return groupStateFor(null, hash, membership);
+  const oldKeys = members.map((base) => base && JSON.stringify([pageOf(base.summary.id), base.summary.part, base.summary.startedAt]));
+  const oldMembership = digest(oldKeys);
+  const old = storedGroupNotes(dir, oldMembership);
+  if (old?.state === "ready" && old.membership === oldMembership) {
+    const oldHash = digest(members.map((base, i) => memberInput(base, oldKeys[i])));
+    if (old.hash === oldHash)
+      return groupStateFor({ ...old, membership: undefined }, hash, membership, oldHash);
+  }
+  const legacyHash = digest(members.map((base) => [
+    base && pageOf(base.summary.id),
+    base?.legacyStart,
+    base?.done?.status,
+    base?.notesDigest,
+    null,
+    base?.done?.status === "failed" ? base.summary.endedAt : undefined
+  ]));
+  return groupStateFor(saved, hash, membership, legacyHash);
+}
+function recordingSkipped(callsDir, id) {
+  return readJson(join14(callsDir, id, "db.json"))?.skipped === true;
 }
 function dbIdOf(dir) {
-  const id = readJson2(join12(dir, "db.json"))?.id;
+  const id = readJson(join14(dir, "db.json"))?.id;
   return typeof id === "string" && id !== "" ? id : null;
 }
 function lateAudio(dir) {
-  const debug = readJson2(join12(dir, "debug.json"));
+  const debug = readJson(join14(dir, "debug.json"));
   const start = debug?.callStartMs, end = debug?.callEndMs;
   if (typeof start !== "number" || typeof end !== "number" || !Number.isFinite(start) || !Number.isFinite(end))
     return [];
   const length = Math.ceil((end - start) / 1000);
   const spans2 = [];
-  for (const b of readLines(join12(dir, LATE_AUDIO))) {
+  for (const b of readLines(join14(dir, LATE_AUDIO))) {
     if (!Number.isFinite(b.t0) || !Number.isFinite(b.samples) || !(b.sampleRate > 0))
       continue;
     const from = Math.max(0, Math.floor((b.t0 - start) / 1000));
@@ -36904,11 +39008,48 @@ function lateAudio(dir) {
   return merged;
 }
 function readCall(callsDir, id, rt, notes, hidden) {
-  const summary = callSummary(callsDir, id, rt);
+  const summary = meetingSummary(callsDir, id, rt, hidden);
   if (summary === null)
     return null;
-  const dir = join12(callsDir, id);
-  const detail = { summary, transcript: readJson2(join12(dir, "transcript.json")) };
+  if (!summary.parts)
+    return recordingDetail(callsDir, summary, notes, hidden);
+  const detail = combinedDetail(callsDir, summary, rt);
+  if (!detail)
+    return null;
+  if (summary.guard && groupHasTranscript(summary)) {
+    const state = groupNotesFor(callsDir, summary, rt);
+    const eligible = groupNotesEligible(summary, state, rt.now ?? Date.now());
+    Object.assign(detail, readGroupNotes(state, !!rt.groupNotesOffReason, eligible));
+  }
+  return detail;
+}
+function readGroupNotesInput(callsDir, summary, rt) {
+  return combinedDetail(callsDir, summary, rt, true);
+}
+function combinedDetail(callsDir, summary, rt, omitSkipped = false) {
+  const members = [];
+  for (const part of summary.parts ?? [summary.id]) {
+    if (omitSkipped && recordingSkipped(callsDir, part))
+      continue;
+    const member = callSummary(callsDir, part, rt);
+    if (member === null)
+      return null;
+    members.push(recordingDetail(callsDir, member));
+  }
+  const first = members[0]?.summary;
+  const inputSummary = omitSkipped && first ? {
+    ...summary,
+    title: first.title,
+    startedAt: first.startedAt,
+    language: first.language,
+    durationMs: members.reduce((total, member) => total + (member.summary.durationMs ?? 0), 0),
+    participants: [...new Set(members.flatMap((m) => m.summary.participants))]
+  } : summary;
+  return mergedDetail(inputSummary, members);
+}
+function recordingDetail(callsDir, summary, notes, hidden) {
+  const dir = join14(callsDir, summary.id);
+  const detail = { summary, transcript: readJson(join14(dir, "transcript.json")) };
   const dbId = dbIdOf(dir);
   if (dbId !== null)
     detail.dbId = dbId;
@@ -36933,24 +39074,32 @@ function readCall(callsDir, id, rt, notes, hidden) {
   }
   return detail;
 }
-function callMarkdown(callsDir, id, rt, notes) {
-  const summary = callSummary(callsDir, id, rt);
+function callMarkdown(callsDir, id, rt, notes, hidden) {
+  const summary = meetingSummary(callsDir, id, rt, hidden);
   if (summary === null)
     return null;
+  if (summary.parts) {
+    const detail = readCall(callsDir, summary.id, rt, notes, hidden);
+    if (!detail?.transcript)
+      return null;
+    const text2 = toMarkdown(detail.transcript, detail.lateAudio, detail.breaks);
+    return detail.notes ? `${text2}
+${notesMarkdown(detail.notes)}` : text2;
+  }
   let text;
   try {
-    text = readFileSync9(join12(callsDir, id, "transcript.md"), "utf8");
+    text = readFileSync9(join14(callsDir, id, "transcript.md"), "utf8");
   } catch {
     return null;
   }
-  const late = summary.status === "ready" ? lateAudio(join12(callsDir, id)) : [];
-  const transcript = late.length > 0 ? readJson2(join12(callsDir, id, "transcript.json")) : null;
+  const late = summary.status === "ready" ? lateAudio(join14(callsDir, id)) : [];
+  const transcript = late.length > 0 ? readJson(join14(callsDir, id, "transcript.json")) : null;
   if (transcript !== null) {
     try {
       text = toMarkdown(transcript, late);
     } catch {}
   }
-  const info = summary.status === "ready" ? notes?.(dbIdOf(join12(callsDir, id))) ?? null : null;
+  const info = summary.status === "ready" ? notes?.(dbIdOf(join14(callsDir, id))) ?? null : null;
   return info?.notes ? `${text.replace(/\n*$/u, `
 `)}
 ${notesMarkdown(info.notes)}` : text;
@@ -36974,7 +39123,10 @@ function notesMarkdown(notes) {
 `).replace(/\n+$/u, "")}
 `;
 }
-var callId = (value) => typeof value === "string" && CALL_ID.test(value) ? value : null, WANTED, MARKERS, batchOf = (line) => {
+var callId = (value) => typeof value === "string" && CALL_ID.test(value) ? value : null, pageOf = (name) => name.replace(/~\d+$/u, ""), partSuffix = (name) => {
+  const m = /~(\d+)$/u.exec(name);
+  return m === null ? Infinity : Number(m[1]);
+}, WANTED, MARKERS, batchOf = (line) => {
   try {
     const b = JSON.parse(line);
     return Number.isFinite(b.t0) && Number.isFinite(b.samples) && b.sampleRate > 0 ? b : null;
@@ -36985,17 +39137,31 @@ var callId = (value) => typeof value === "string" && CALL_ID.test(value) ? value
 `)[0].slice(0, 200) : undefined, EARLIER_PART, DONE_STATUS, cache, FILES, bullets = (items) => items.map((item) => `- ${item}`);
 var init_calls = __esm(() => {
   init_shared();
+  init_config();
   init_attribution();
   init_files();
+  init_group_notes();
   init_ingest();
+  init_meeting_groups();
   init_parts();
   init_pipeline();
+  init_recording_id();
   WANTED = new Set(["call.joined", "call.ended", "capture.stopped", "call.title", "call.language", "page.loaded", "meet.device", "roster"]);
   MARKERS = [...WANTED].map((name) => `"name":"${name}"`);
   EARLIER_PART = /~\d+$/u;
   DONE_STATUS = { published: "ready", failed: "failed", empty: "empty" };
   cache = new Map;
-  FILES = ["done.json", "transcript.json", "events.jsonl", "late-events.jsonl", "attempts.json", "part.json", "db.json"];
+  FILES = [
+    "done.json",
+    "transcript.json",
+    "events.jsonl",
+    "late-events.jsonl",
+    "attempts.json",
+    "part.json",
+    "db.json",
+    "debug.json",
+    GROUP_BOUNDARY
+  ];
 });
 
 // src/recorder/paths.ts
@@ -37016,9 +39182,9 @@ var init_paths2 = __esm(() => {
 
 // src/recorder/instance.ts
 import { randomBytes as randomBytes3 } from "crypto";
-import { existsSync as existsSync8, mkdirSync as mkdirSync6, rmSync as rmSync6, statSync as statSync6, utimesSync } from "fs";
+import { existsSync as existsSync10, mkdirSync as mkdirSync7, rmSync as rmSync9, statSync as statSync6, utimesSync } from "fs";
 import { uptime } from "os";
-import { join as join13 } from "path";
+import { join as join15 } from "path";
 function pidAlive(pid) {
   try {
     process.kill(pid, 0);
@@ -37061,7 +39227,7 @@ function parseOwner(value) {
 }
 function makeDir(path) {
   try {
-    mkdirSync6(path);
+    mkdirSync7(path);
     return true;
   } catch (error) {
     if (error?.code === "EEXIST")
@@ -37080,7 +39246,7 @@ class InstanceLock {
   suspect = null;
   constructor(o) {
     this.o = o;
-    this.path = join13(o.locksDir, LOCK_NAME);
+    this.path = join15(o.locksDir, LOCK_NAME);
     this.guard = `${this.path}.guard`;
   }
   now() {
@@ -37090,7 +39256,7 @@ class InstanceLock {
     return this.owner !== null;
   }
   current() {
-    return parseOwner(readJson(join13(this.path, OWNER_FILE)));
+    return parseOwner(readJson(join15(this.path, OWNER_FILE)));
   }
   staleReason(owner) {
     const now = this.now();
@@ -37104,7 +39270,7 @@ class InstanceLock {
     const started = Date.parse(owner.startedAt);
     if (Number.isFinite(started) && started < boot - 5000)
       return `pid ${owner.pid} ran before this boot`;
-    const touched = mtimeOf(join13(this.path, OWNER_FILE));
+    const touched = mtimeOf(join15(this.path, OWNER_FILE));
     if (touched === null || now - touched < (this.o.staleMs ?? STALE_MS)) {
       this.suspect = null;
       return null;
@@ -37127,7 +39293,7 @@ class InstanceLock {
     if (mtime === null || this.now() - mtime < OWNER_GRACE_MS)
       return false;
     this.o.log(`removing the stale guard ${this.guard}`);
-    rmSync6(this.guard, { recursive: true, force: true });
+    rmSync9(this.guard, { recursive: true, force: true });
     return makeDir(this.guard);
   }
   claim() {
@@ -37135,9 +39301,9 @@ class InstanceLock {
       return false;
     const owner = { pid: process.pid, token: this.token, version: this.o.version, startedAt: new Date(this.now()).toISOString() };
     try {
-      writeJsonAtomic2(join13(this.path, OWNER_FILE), owner);
+      writeJsonAtomic2(join15(this.path, OWNER_FILE), owner);
     } catch (error) {
-      rmSync6(this.path, { recursive: true, force: true });
+      rmSync9(this.path, { recursive: true, force: true });
       throw error;
     }
     this.owner = owner;
@@ -37147,7 +39313,7 @@ class InstanceLock {
   tryAcquire() {
     if (this.owner !== null)
       return { ok: true };
-    mkdirSync6(this.o.locksDir, { recursive: true });
+    mkdirSync7(this.o.locksDir, { recursive: true });
     if (this.claim())
       return { ok: true };
     if (!this.claimGuard())
@@ -37158,10 +39324,10 @@ class InstanceLock {
       if (why === null)
         return { ok: false, owner };
       this.o.log(`taking over ${this.path}: ${why}`);
-      rmSync6(this.path, { recursive: true, force: true });
+      rmSync9(this.path, { recursive: true, force: true });
       return this.claim() ? { ok: true } : { ok: false, owner: this.current() };
     } finally {
-      rmSync6(this.guard, { recursive: true, force: true });
+      rmSync9(this.guard, { recursive: true, force: true });
     }
   }
   touch() {
@@ -37170,7 +39336,7 @@ class InstanceLock {
     const now = new Date(this.now());
     try {
       const current = this.current();
-      if (current === null && existsSync8(this.path)) {
+      if (current === null && existsSync10(this.path)) {
         this.o.log(`could not read the owner of ${this.path}; keeping it`);
         return;
       }
@@ -37187,7 +39353,7 @@ class InstanceLock {
         }
         return;
       }
-      utimesSync(join13(this.path, OWNER_FILE), now, now);
+      utimesSync(join15(this.path, OWNER_FILE), now, now);
     } catch (error) {
       this.o.log(`could not touch ${this.path}: ${String(error)}`);
     }
@@ -37203,9 +39369,9 @@ class InstanceLock {
       }
       try {
         if (this.current()?.token === this.token)
-          rmSync6(this.path, { recursive: true, force: true });
+          rmSync9(this.path, { recursive: true, force: true });
       } finally {
-        rmSync6(this.guard, { recursive: true, force: true });
+        rmSync9(this.guard, { recursive: true, force: true });
       }
     } catch (error) {
       this.o.log(`could not release ${this.path}: ${String(error)}`);
@@ -37227,9 +39393,9 @@ var init_instance = __esm(() => {
 });
 
 // src/recorder/secret.ts
-import { chmodSync as chmodSync3, mkdirSync as mkdirSync7, readFileSync as readFileSync10, renameSync as renameSync7, writeFileSync as writeFileSync3 } from "fs";
-import { createHash as createHash5, createHmac, randomBytes as randomBytes4 } from "crypto";
-import { dirname as dirname6 } from "path";
+import { chmodSync as chmodSync3, mkdirSync as mkdirSync8, readFileSync as readFileSync10, renameSync as renameSync8, writeFileSync as writeFileSync4 } from "fs";
+import { createHash as createHash7, createHmac, randomBytes as randomBytes4 } from "crypto";
+import { dirname as dirname7 } from "path";
 function loadSecret(file) {
   try {
     const secret = readFileSync10(file, "utf8").trim();
@@ -37248,21 +39414,86 @@ function createSecretIfMissing(file) {
   }
   if (text !== null && text.trim() !== "")
     return { secret: text.trim(), created: false };
-  mkdirSync7(dirname6(file), { recursive: true, mode: 448 });
+  mkdirSync8(dirname7(file), { recursive: true, mode: 448 });
   const secret = randomBytes4(32).toString("hex");
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync3(tmp, `${secret}
+  writeFileSync4(tmp, `${secret}
 `, { mode: 384, flag: "wx" });
   chmodSync3(tmp, 384);
-  renameSync7(tmp, file);
+  renameSync8(tmp, file);
   return { secret, created: true };
 }
-var serviceProof = (secret, nonce) => createHmac("sha256", secret).update(serviceProofInput(nonce)).digest("hex"), linkSecret = (secret) => createHash5("sha256").update(linkSecretInput(secret)).digest("hex");
+var serviceProof = (secret, nonce) => createHmac("sha256", secret).update(serviceProofInput(nonce)).digest("hex"), linkSecret = (secret) => createHash7("sha256").update(linkSecretInput(secret)).digest("hex");
 var init_secret = __esm(() => {
   init_wire_contract();
 });
 
+// src/recorder/meeting-action.ts
+import { join as join16 } from "path";
+function meetingForAction(callsDir, id, rt, hidden, startedAt, expected) {
+  const summary = meetingSummary(callsDir, id, rt, hidden);
+  if (!summary)
+    return expected ? changedMembership : { ok: false, status: 404, error: "Meeting not found." };
+  if (summary.parts && !expected)
+    return guardRequired;
+  if (startedAt !== undefined && startedAt !== summary.startedAt)
+    return changedMembership;
+  if (expected && !matchesMembership(expected, guardFor(summary)))
+    return changedMembership;
+  return { ok: true, summary, members: summary.parts ?? [summary.id] };
+}
+function setGroupBoundary(callsDir, id, action, rt, hidden, previousId, expected, previousGuard) {
+  const target = callSummary(callsDir, id, rt);
+  const meetings = listCalls(callsDir, Infinity, rt, hidden);
+  const meeting = meetings.find((s) => s.id === id || s.parts?.includes(id));
+  if (!target || !meeting)
+    return expected ? changedMembership : { ok: false, status: 404, error: "Recording not found." };
+  if (expected && !matchesMembership(expected, guardFor(meeting)))
+    return changedMembership;
+  const index = meeting.parts?.indexOf(id) ?? -1;
+  const previous = index > 0 ? meeting.parts[index - 1] : meeting.mergePrevious;
+  if (previousId !== undefined && previousId !== previous)
+    return changedMembership;
+  if (action === "merge" && previousGuard && !matchesMembership(previousGuard, meeting.mergePreviousGuard))
+    return changedMembership;
+  const predecessor = previous ? callSummary(callsDir, previous, rt) : null;
+  const previousKey = predecessor && recordingIdentities.get(predecessor);
+  if (!predecessor || !previousKey || !recordingIdentities.has(target))
+    return unavailable;
+  const path = join16(callsDir, id, GROUP_BOUNDARY);
+  const saved = readJson(path);
+  if (saved?.action === action && boundaryMatches(saved, predecessor))
+    return { ok: true, id: meeting.id };
+  if (action === "split" && index <= 0 || action === "merge" && index > 0)
+    return unavailable;
+  const previousMeeting = meetings.find((m) => m.id === predecessor.id || m.parts?.includes(predecessor.id));
+  const mergedMembers = action === "merge" && previousMeeting ? [previousMeeting, meeting].flatMap((m) => (m.parts ?? [m.id]).map((part) => {
+    const recording = callSummary(callsDir, part, rt);
+    return recording ? recordingIdentities.get(recording) : undefined;
+  })) : Array.isArray(saved?.mergedMembers) ? saved.mergedMembers.filter(isRecordingIdentity) : undefined;
+  if (mergedMembers && !mergedMembers.every(isRecordingIdentity))
+    return changedMembership;
+  writeJsonAtomic2(path, { action, previousKey, mergedMembers });
+  const updated = meetingSummary(callsDir, id, rt, hidden);
+  return { ok: true, id: updated?.id ?? id };
+}
+var changedMembership, unavailable, guardRequired;
+var init_meeting_action = __esm(() => {
+  init_calls();
+  init_files();
+  init_meeting_groups();
+  init_recording_id();
+  changedMembership = { ok: false, status: 412, error: "The recordings in this meeting changed." };
+  unavailable = { ok: false, status: 409, error: "This recording boundary is unavailable." };
+  guardRequired = { ok: false, status: 409, error: "Update the extension to change this meeting.", code: "meeting_guard_required" };
+});
+
 // src/recorder/app.ts
+import { existsSync as existsSync11, lstatSync as lstatSync7 } from "fs";
+import { join as join17 } from "path";
+function validStart(value) {
+  return value === undefined || typeof value === "number" && Number.isSafeInteger(value);
+}
 function loopbackHost(request, url, port) {
   if (port === null)
     return false;
@@ -37270,8 +39501,15 @@ function loopbackHost(request, url, port) {
   return host === `127.0.0.1:${port}` || host === `localhost:${port}`;
 }
 function createApp(o) {
-  const runtime = () => ({ ...o.finishing(), selfName: o.config().selfName });
+  const runtime = o.runtime ?? (() => ({
+    ...o.finishing(),
+    selfName: o.config().selfName,
+    mergeGapMinutes: o.config().mergeGapMinutes
+  }));
+  const forRead = (grouped) => ({ ...runtime(), perRecording: !grouped });
+  const withGuard = (summary) => ({ ...summary, guard: guardFor(summary) });
   const failingParts = new Set;
+  const actionError = (outcome) => Response.json({ error: outcome.error, ...outcome.code && { code: outcome.code } }, { status: outcome.status });
   function status() {
     const extras = {};
     const merge2 = (part, index) => {
@@ -37291,47 +39529,77 @@ function createApp(o) {
     return {
       ...extras,
       ...o.recording ? { recording: o.recording() } : {},
+      meetingGuards: 1,
+      mergeGapMinutes: runtime().mergeGapMinutes ?? DEFAULTS.mergeGapMinutes,
       disk: o.disk.status(),
       apiKey: (o.config().apiKey ?? "") !== "",
       finishing: { current, queued: queued.length }
     };
   }
-  async function callRoute(request, rawId, action) {
-    let id = null;
+  async function callRoute(request, rawId, action, guarded, grouped) {
+    let id;
     try {
-      id = callId(decodeURIComponent(rawId));
+      id = callId(decodeURIComponent(rawId)) ?? undefined;
     } catch {}
-    if (id === null)
-      return new Response("bad id", { status: 400 });
+    if (!id)
+      return new Response("bad id or unknown recording", { status: 400 });
     const notFound = new Response("not found", { status: 404 });
     if (request.method === "DELETE" && action === "" && o.remove) {
-      const rawStart = new URL(request.url).searchParams.get("startedAt");
+      const { searchParams } = new URL(request.url);
+      if (!guarded && (searchParams.has("parts") || searchParams.has("digest") || searchParams.has("count")))
+        return actionError(guardRequired);
+      const rawStart = searchParams.get("startedAt");
       const startedAt = rawStart === null ? undefined : Number(rawStart);
       if (rawStart !== null && (rawStart.trim() === "" || !Number.isFinite(startedAt) || !Number.isInteger(startedAt))) {
         return new Response("bad startedAt", { status: 400 });
       }
-      const result = o.remove(id, startedAt);
-      return result.ok ? Response.json({ removed: result.removed }) : new Response(result.error, { status: result.status });
+      const guard = guarded ? { count: Number(searchParams.get("count")), digest: searchParams.get("digest") } : undefined;
+      if (guarded && !validMembershipGuard(guard))
+        return new Response("bad membership guard", { status: 400 });
+      const expected = validMembershipGuard(guard) ? guard : undefined;
+      const target = meetingForAction(o.callsDir, id, runtime(), o.hidden, startedAt, expected);
+      if (!target.ok && (guarded || target.status !== 404 || existsSync11(join17(o.callsDir, id))))
+        return actionError(target);
+      const result = o.remove(target.ok ? target.summary.id : id, startedAt, guarded && target.ok ? target.members : undefined, expected);
+      if (!result.ok)
+        return guarded ? actionError(result) : new Response(result.error, { status: result.status });
+      if (result.removed.length === 0)
+        return guarded ? actionError(changedMembership) : notFound;
+      return Response.json({ removed: result.removed });
     }
     if (request.method === "GET" && action === "") {
-      const call = readCall(o.callsDir, id, runtime(), o.notes, o.hidden);
-      return call === null ? notFound : Response.json(call);
+      const call = readCall(o.callsDir, id, forRead(grouped), o.notes, o.hidden);
+      if (call === null)
+        return notFound;
+      return Response.json(grouped ? { ...call, summary: withGuard(call.summary) } : call);
     }
     if (request.method === "GET" && action === "markdown") {
-      const markdown = callMarkdown(o.callsDir, id, runtime(), o.notes);
+      const markdown = callMarkdown(o.callsDir, id, forRead(grouped), o.notes, o.hidden);
       return markdown === null ? notFound : new Response(markdown, { headers: { "content-type": "text/markdown; charset=utf-8" } });
     }
     if (request.method === "POST" && action === "title") {
       const body = await request.json().catch(() => null);
+      if (!guarded && (body?.parts !== undefined || body?.guard !== undefined))
+        return actionError(guardRequired);
       const title = callTitle(body?.title);
-      if (title === null)
-        return new Response("bad title", { status: 400 });
-      if (callSummary(o.callsDir, id, runtime()) === null)
-        return notFound;
+      const guard = guarded ? body?.guard : undefined;
+      if (title === null || !validStart(body?.startedAt) || guarded && !validMembershipGuard(guard)) {
+        return new Response("bad title or meeting", { status: 400 });
+      }
+      const target = meetingForAction(o.callsDir, id, runtime(), o.hidden, body?.startedAt, validMembershipGuard(guard) ? guard : undefined);
+      if (!target.ok)
+        return actionError(target);
+      id = target.summary.id;
+      for (const name of ["events.jsonl", "late-events.jsonl"]) {
+        const file = lstatSync7(join17(o.callsDir, id, name), { throwIfNoEntry: false });
+        if (file && !file.isFile())
+          return actionError({ status: 409, error: "The recording's event log is unavailable." });
+      }
       const recorded = o.ingest.recordEvent({ page: id, t: titleTime(o.callsDir, id, Date.now()), name: "call.title", data: { title } });
       if (!recorded.ok)
         return recorded;
-      return Response.json(callSummary(o.callsDir, id, runtime()));
+      const summary = guarded ? meetingSummary(o.callsDir, id, runtime(), o.hidden) : callSummary(o.callsDir, id, runtime());
+      return Response.json(guarded && summary ? withGuard(summary) : summary);
     }
     return notFound;
   }
@@ -37362,11 +39630,50 @@ function createApp(o) {
       if (request.method === "GET" && url.pathname === ROUTES.calls) {
         const limit = Math.floor(Number(url.searchParams.get("limit") ?? CALLS_LIMIT));
         const clamped = Number.isFinite(limit) ? Math.min(CALLS_MAX, Math.max(1, limit)) : CALLS_LIMIT;
-        return Response.json({ calls: listCalls(o.callsDir, clamped, runtime(), o.hidden) });
+        const grouped = url.searchParams.get("groups") === "1";
+        const calls = listCalls(o.callsDir, clamped, forRead(grouped), o.hidden);
+        return Response.json({ calls: grouped ? calls.map(withGuard) : calls });
       }
-      const call = CALL_ROUTE.exec(url.pathname);
+      const guarded = url.pathname.startsWith(GUARDED_PREFIX);
+      const path = guarded ? unguardedRoute(url.pathname) : url.pathname;
+      const call = CALL_ROUTE.exec(path);
       if (call !== null)
-        return await callRoute(request, call[1], call[2] ?? "");
+        return await callRoute(request, call[1], call[2] ?? "", guarded, url.searchParams.get("groups") === "1");
+      if (request.method === "POST" && path === ROUTES.callNotes) {
+        if (!guarded)
+          return actionError(guardRequired);
+        const body = await request.json().catch(() => null);
+        const id = callId(body?.id);
+        if (!id || !validMembershipGuard(body?.guard))
+          return new Response("bad meeting", { status: 400 });
+        const off = await o.checkGroupNotesOff?.();
+        const rt = runtime();
+        const target = meetingForAction(o.callsDir, id, rt, o.hidden, undefined, body.guard);
+        if (!target.ok)
+          return actionError(target);
+        const reason = off ?? rt.groupNotesOffReason;
+        if (reason || !groupHasTranscript(target.summary) || !readGroupNotesInput(o.callsDir, target.summary, rt)?.transcript?.turns.length) {
+          return actionError({ error: reason || "Whole-meeting notes are unavailable.", status: 409 });
+        }
+        requestGroupNotes(join17(o.callsDir, target.summary.id), groupNotesFor(o.callsDir, target.summary, rt), body.guard.digest);
+        o.onGroupChanged?.();
+        return Response.json({ ok: true }, { status: 202 });
+      }
+      if (request.method === "POST" && path === ROUTES.callGroup) {
+        if (!guarded)
+          return actionError(guardRequired);
+        const body = await request.json().catch(() => null);
+        const id = callId(body?.id);
+        const previousId = callId(body?.previousId);
+        if (!id || !previousId || !validMembershipGuard(body?.guard) || body.action !== "split" && (body.action !== "merge" || !validMembershipGuard(body.previousGuard))) {
+          return new Response("bad group boundary", { status: 400 });
+        }
+        const outcome = setGroupBoundary(o.callsDir, id, body.action, runtime(), o.hidden, previousId, body.guard, body.previousGuard);
+        if (!outcome.ok)
+          return actionError(outcome);
+        o.onGroupChanged?.();
+        return Response.json(outcome);
+      }
       if (request.method === "POST" && url.pathname === ROUTES.event)
         return o.ingest.handleEvent(await request.json().catch(() => null));
       if (request.method === "POST" && url.pathname === ROUTES.pcm) {
@@ -37392,16 +39699,20 @@ function createApp(o) {
 }
 var CALLS_LIMIT = 50, CALLS_MAX = 200;
 var init_app = __esm(() => {
+  init_config();
+  init_meeting_groups();
   init_shared();
   init_secret();
   init_wire_contract();
   init_calls();
   init_files();
+  init_group_notes();
+  init_meeting_action();
 });
 
 // src/recorder/retention.ts
-import { closeSync as closeSync8, existsSync as existsSync9, openSync as openSync8, readFileSync as readFileSync11, readSync as readSync5, readdirSync as readdirSync5, rmSync as rmSync7, statSync as statSync7 } from "fs";
-import { basename as basename5, join as join14 } from "path";
+import { closeSync as closeSync9, existsSync as existsSync12, openSync as openSync9, readFileSync as readFileSync11, readSync as readSync6, readdirSync as readdirSync6, rmSync as rmSync10, statSync as statSync7 } from "fs";
+import { basename as basename5, join as join18 } from "path";
 function audioVerdict(f, now, policy = {}) {
   const retentionMs = policy.retentionMs ?? AUDIO_RETENTION_MS;
   if (f.deleted)
@@ -37440,32 +39751,32 @@ function audioVerdict(f, now, policy = {}) {
   return { keep: false, why: status === "empty" ? "retention (empty call)" : "retention", startMs: start };
 }
 function firstLine(path) {
-  const fd = openSync8(path, "r");
+  const fd = openSync9(path, "r");
   try {
     const head = Buffer.alloc(65536);
-    const n = readSync5(fd, head, 0, head.length, 0);
+    const n = readSync6(fd, head, 0, head.length, 0);
     return head.subarray(0, n).toString("utf8").split(`
 `)[0] ?? "";
   } finally {
-    closeSync8(fd);
+    closeSync9(fd);
   }
 }
 function recordingStart(dir, done) {
   const fromDone = moment(done.callStartMs);
   if (fromDone !== null)
     return fromDone;
-  const fromDebug = moment(readJson(join14(dir, "debug.json"))?.callStartMs);
+  const fromDebug = moment(readJson(join18(dir, "debug.json"))?.callStartMs);
   if (fromDebug !== null)
     return fromDebug;
-  const fromTranscript = dateMs(readJson(join14(dir, "transcript.json"))?.meetingDate);
+  const fromTranscript = dateMs(readJson(join18(dir, "transcript.json"))?.meetingDate);
   if (fromTranscript !== null)
     return fromTranscript;
   let first = null;
-  for (const file of readdirSync5(dir)) {
+  for (const file of readdirSync6(dir)) {
     if (!STREAM_INDEX.test(file))
       continue;
     try {
-      const received = moment(JSON.parse(firstLine(join14(dir, file))).received);
+      const received = moment(JSON.parse(firstLine(join18(dir, file))).received);
       if (received !== null && (first === null || received < first))
         first = received;
     } catch {}
@@ -37473,14 +39784,14 @@ function recordingStart(dir, done) {
   return first;
 }
 function voiced2(dir) {
-  const end = readJson(join14(dir, "debug.json"))?.callEnd;
+  const end = readJson(join18(dir, "debug.json"))?.callEnd;
   if (end?.by === "lobby")
     return false;
   const before = typeof end?.next?.from === "number" ? end.next.from : Infinity;
-  for (const file of readdirSync5(dir)) {
+  for (const file of readdirSync6(dir)) {
     if (!STREAM_INDEX.test(file))
       continue;
-    for (const b of readLines(join14(dir, file))) {
+    for (const b of readLines(join18(dir, file))) {
       if (typeof b.t0 === "number" && b.t0 >= before)
         continue;
       if (Array.isArray(b.rms) && b.rms.some((r) => typeof r === "number" && r > VOICE_RMS))
@@ -37490,7 +39801,7 @@ function voiced2(dir) {
   return false;
 }
 function noAudio(dir) {
-  return readJson(join14(dir, "debug.json"))?.noAudio === true;
+  return readJson(join18(dir, "debug.json"))?.noAudio === true;
 }
 function transcriptValid(dir) {
   try {
@@ -37500,30 +39811,30 @@ function transcriptValid(dir) {
   }
 }
 function dbState(dir) {
-  if (!existsSync9(join14(dir, "db.json")))
+  if (!existsSync12(join18(dir, "db.json")))
     return "none";
-  const db = readJson(join14(dir, "db.json"));
+  const db = readJson(join18(dir, "db.json"));
   if (db === null || typeof db !== "object")
     return "pending";
   if (db.skipped === true)
     return "skipped";
-  const current = typeof db.hash === "string" && db.hash === sha256File(join14(dir, "transcript.json"));
+  const current = typeof db.hash === "string" && db.hash === sha256File(join18(dir, "transcript.json"));
   if (!current)
     return "pending";
   return typeof db.error === "string" ? "failed" : "ingested";
 }
 function audioFacts(dir) {
   let done = "missing";
-  if (existsSync9(join14(dir, "done.json"))) {
-    const parsed = readJson(join14(dir, "done.json"));
+  if (existsSync12(join18(dir, "done.json"))) {
+    const parsed = readJson(join18(dir, "done.json"));
     done = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed : "torn";
   }
   const known = done;
   return {
-    deleted: existsSync9(join14(dir, "audio-deleted.json")),
-    keepAudio: existsSync9(join14(dir, "keep-audio")),
+    deleted: existsSync12(join18(dir, "audio-deleted.json")),
+    keepAudio: existsSync12(join18(dir, "keep-audio")),
     done,
-    transcript: existsSync9(join14(dir, "transcript.json")),
+    transcript: existsSync12(join18(dir, "transcript.json")),
     transcriptValid: () => transcriptValid(dir),
     db: () => dbState(dir),
     startMs: () => typeof known === "object" ? recordingStart(dir, known) : null,
@@ -37535,29 +39846,29 @@ function sizeOf2(path) {
     const s = statSync7(path);
     if (!s.isDirectory())
       return s.size;
-    return readdirSync5(path).reduce((n, file) => n + sizeOf2(join14(path, file)), 0);
+    return readdirSync6(path).reduce((n, file) => n + sizeOf2(join18(path, file)), 0);
   } catch {
     return 0;
   }
 }
 function deleteAudio(dir, reason, log2) {
   let freed = 0;
-  for (const file of readdirSync5(dir)) {
+  for (const file of readdirSync6(dir)) {
     if (!AUDIO(file))
       continue;
-    freed += sizeOf2(join14(dir, file));
-    rmSync7(join14(dir, file), { recursive: true, force: true });
+    freed += sizeOf2(join18(dir, file));
+    rmSync10(join18(dir, file), { recursive: true, force: true });
   }
-  writeJsonAtomic2(join14(dir, "audio-deleted.json"), { at: new Date().toISOString(), reason, bytes: freed });
+  writeJsonAtomic2(join18(dir, "audio-deleted.json"), { at: new Date().toISOString(), reason, bytes: freed });
   log2(`audio of ${basename5(dir)} deleted (${reason}, ${Math.round(freed / 1e6)} MB)`);
 }
 function expireAudio(callsDir, now, log2, policy = {}) {
-  if (!existsSync9(callsDir))
+  if (!existsSync12(callsDir))
     return;
-  for (const name of readdirSync5(callsDir)) {
+  for (const name of readdirSync6(callsDir)) {
     if (callId(name) === null)
       continue;
-    const dir = join14(callsDir, name);
+    const dir = join18(callsDir, name);
     try {
       if (!statSync7(dir).isDirectory())
         continue;
@@ -37571,9 +39882,9 @@ function expireAudio(callsDir, now, log2, policy = {}) {
 }
 function lastTouched(dir) {
   let newest = statSync7(dir).mtimeMs;
-  for (const file of readdirSync5(dir)) {
+  for (const file of readdirSync6(dir)) {
     try {
-      newest = Math.max(newest, statSync7(join14(dir, file)).mtimeMs);
+      newest = Math.max(newest, statSync7(join18(dir, file)).mtimeMs);
     } catch {}
   }
   return newest;
@@ -37581,7 +39892,7 @@ function lastTouched(dir) {
 function hasCaptions(dir) {
   for (const file of ["events.jsonl", "late-events.jsonl"]) {
     try {
-      if (CAPTION_EVENT.test(readFileSync11(join14(dir, file), "utf8")))
+      if (CAPTION_EVENT.test(readFileSync11(join18(dir, file), "utf8")))
         return true;
     } catch {}
   }
@@ -37589,10 +39900,10 @@ function hasCaptions(dir) {
 }
 function voicedMs(dir) {
   let total = 0;
-  for (const file of readdirSync5(dir)) {
+  for (const file of readdirSync6(dir)) {
     if (!STREAM_INDEX.test(file))
       continue;
-    for (const b of readLines(join14(dir, file))) {
+    for (const b of readLines(join18(dir, file))) {
       if (!Array.isArray(b.rms) || b.rms.length === 0)
         continue;
       const loud = b.rms.filter((r) => typeof r === "number" && r > VOICE_RMS).length;
@@ -37611,19 +39922,19 @@ function lobbyMayBeCall(dir) {
   return ms > LOBBY_VOICE_MS ? `${Math.round(ms / 1000)} s of voice` : null;
 }
 function collectLobbies(callsDir, now, log2, ingest) {
-  if (!existsSync9(callsDir))
+  if (!existsSync12(callsDir))
     return [];
   const removed = [];
-  for (const name of readdirSync5(callsDir)) {
+  for (const name of readdirSync6(callsDir)) {
     if (callId(name) === null)
       continue;
-    const dir = join14(callsDir, name);
+    const dir = join18(callsDir, name);
     try {
       if (!statSync7(dir).isDirectory())
         continue;
-      if (readJson(join14(dir, "done.json"))?.status !== "not_joined")
+      if (readJson(join18(dir, "done.json"))?.status !== "not_joined")
         continue;
-      if (existsSync9(join14(dir, "keep-audio")))
+      if (existsSync12(join18(dir, "keep-audio")))
         continue;
       if (now - lastTouched(dir) < LOBBY_GC_MS)
         continue;
@@ -37633,7 +39944,7 @@ function collectLobbies(callsDir, now, log2, ingest) {
         continue;
       if (voiced2(dir) || hasCaptions(dir))
         continue;
-      rmSync7(dir, { recursive: true, force: true });
+      rmSync10(dir, { recursive: true, force: true });
       if (name === page)
         ingest?.forget(page);
       removed.push(name);
@@ -37696,35 +40007,35 @@ var init_retention = __esm(() => {
 });
 
 // src/recorder/compress.ts
-import { closeSync as closeSync9, existsSync as existsSync10, fsyncSync as fsyncSync4, linkSync as linkSync2, mkdirSync as mkdirSync8, openSync as openSync9, readdirSync as readdirSync6, rmSync as rmSync8, statSync as statSync8, unlinkSync } from "fs";
+import { closeSync as closeSync10, existsSync as existsSync13, fsyncSync as fsyncSync4, linkSync as linkSync3, mkdirSync as mkdirSync9, openSync as openSync10, readdirSync as readdirSync7, rmSync as rmSync11, statSync as statSync8, unlinkSync } from "fs";
 import { open as open2, rm as rm2 } from "fs/promises";
-import { basename as basename6, join as join15 } from "path";
+import { basename as basename6, join as join19 } from "path";
 function notCompressible(dir) {
-  if (!existsSync10(join15(dir, "done.json")))
+  if (!existsSync13(join19(dir, "done.json")))
     return "not finished";
-  const status = readJson(join15(dir, "done.json"))?.status;
+  const status = readJson(join19(dir, "done.json"))?.status;
   if (typeof status !== "string" || !FINISHED.has(status))
     return `status ${String(status)}`;
-  if (existsSync10(join15(dir, "keep-audio")))
+  if (existsSync13(join19(dir, "keep-audio")))
     return "keep-audio";
-  if (existsSync10(join15(dir, "audio-deleted.json")))
+  if (existsSync13(join19(dir, "audio-deleted.json")))
     return "audio deleted";
   return null;
 }
 function readRecord(dir) {
-  const r = readJson(join15(dir, COMPRESSED_FILE));
+  const r = readJson(join19(dir, COMPRESSED_FILE));
   return r !== null && Array.isArray(r.streams) ? r : null;
 }
 function rawStreams(dir) {
   const kept = (readRecord(dir)?.kept ?? []).filter((k2) => !(typeof k2.why === "string" && k2.why.startsWith(AFCONVERT_TOO_SHORT)));
   const keys = [];
-  for (const file of readdirSync6(dir).sort()) {
+  for (const file of readdirSync7(dir).sort()) {
     const key2 = STREAM_PCM.exec(file)?.[1];
     if (key2 === undefined)
       continue;
     let size;
     try {
-      size = statSync8(join15(dir, file)).size;
+      size = statSync8(join19(dir, file)).size;
     } catch {
       continue;
     }
@@ -37739,7 +40050,7 @@ function record(dir, entry) {
   const streams = entry.stream ? [...prev.streams.filter((s) => s.key !== key2), entry.stream] : prev.streams;
   const kept = [...(prev.kept ?? []).filter((k2) => k2.key !== key2), ...entry.kept ? [entry.kept] : []];
   const next = { at: new Date().toISOString(), streams, ...kept.length > 0 ? { kept } : {} };
-  writeFileAtomic2(join15(dir, COMPRESSED_FILE), `${JSON.stringify(next)}
+  writeFileAtomic2(join19(dir, COMPRESSED_FILE), `${JSON.stringify(next)}
 `);
 }
 function moved(dir, identity) {
@@ -37828,8 +40139,8 @@ async function verify(flacPath, pcm, size, check, o) {
 }
 async function compressStream(dir, identity, key2, work, o) {
   const name = basename6(dir);
-  const pcmPath = join15(dir, `${key2}.pcm`);
-  const target = join15(dir, `${key2}.flac`);
+  const pcmPath = join19(dir, `${key2}.pcm`);
+  const target = join19(dir, `${key2}.flac`);
   let pcm;
   try {
     pcm = await open2(pcmPath, "r");
@@ -37838,12 +40149,12 @@ async function compressStream(dir, identity, key2, work, o) {
       return { skipped: "the PCM is gone", stop: false };
     throw error;
   }
-  const flac = join15(work, `${key2}.flac`);
+  const flac = join19(work, `${key2}.flac`);
   try {
     const before = await pcm.stat();
     if (before.size < MIN_PCM_BYTES)
       return { skipped: before.size === 0 ? "empty" : "too short to gain from FLAC", stop: false };
-    const existing = existsSync10(target);
+    const existing = existsSync13(target);
     let differs = unfit(before.size);
     if (differs === null) {
       const room = tooLittleRoom(before.size, o);
@@ -37851,12 +40162,12 @@ async function compressStream(dir, identity, key2, work, o) {
         return { skipped: room, stop: true };
       try {
         if (!existing) {
-          const wav = join15(work, "in.wav");
+          const wav = join19(work, "in.wav");
           await writeWav(pcm, before.size, wav);
           await (o.codec ?? flacCodec).encode(wav, flac);
           await rm2(wav, { force: true });
         }
-        differs = await verify(existing ? target : flac, pcm, before.size, join15(work, "check.wav"), o);
+        differs = await verify(existing ? target : flac, pcm, before.size, join19(work, "check.wav"), o);
       } catch (error) {
         const gone = moved(dir, identity);
         if (gone !== null)
@@ -37873,7 +40184,7 @@ async function compressStream(dir, identity, key2, work, o) {
     if (why !== null)
       return { skipped: why, stop: true };
     if (differs !== null) {
-      rmSync8(flac, { force: true });
+      rmSync11(flac, { force: true });
       const kept = { key: key2, pcmBytes: before.size, why: differs };
       recordNow(dir, name, { kept }, o.log);
       return { kept };
@@ -37883,7 +40194,7 @@ async function compressStream(dir, identity, key2, work, o) {
       return { skipped: changed, stop: false };
     if (!existing) {
       try {
-        linkSync2(flac, target);
+        linkSync3(flac, target);
       } catch (error) {
         if (errno(error) === "EEXIST")
           return { skipped: `a ${key2}.flac appeared meanwhile`, stop: false };
@@ -37911,10 +40222,10 @@ async function compressCall(dir, o) {
   } catch (error) {
     return { ...outcome, skipped: String(error) };
   }
-  const work = join15(dir, WORK_DIR);
+  const work = join19(dir, WORK_DIR);
   try {
-    rmSync8(work, { recursive: true, force: true });
-    mkdirSync8(work);
+    rmSync11(work, { recursive: true, force: true });
+    mkdirSync9(work);
     for (const key2 of rawStreams(dir)) {
       let result;
       try {
@@ -37924,9 +40235,9 @@ async function compressCall(dir, o) {
         const gone = moved(dir, identity);
         result = gone !== null ? { skipped: gone, stop: true } : isDiskFull(error) ? { skipped: `too little room: ${String(error)}`, stop: true } : { failed: String(error) };
       } finally {
-        rmSync8(join15(work, "in.wav"), { force: true });
-        rmSync8(join15(work, "check.wav"), { force: true });
-        rmSync8(join15(work, `${key2}.flac`), { force: true });
+        rmSync11(join19(work, "in.wav"), { force: true });
+        rmSync11(join19(work, "check.wav"), { force: true });
+        rmSync11(join19(work, `${key2}.flac`), { force: true });
       }
       if ("done" in result)
         outcome.streams.push(result.done);
@@ -37944,7 +40255,7 @@ async function compressCall(dir, o) {
   } catch (error) {
     outcome.stopped = String(error);
   } finally {
-    rmSync8(work, { recursive: true, force: true });
+    rmSync11(work, { recursive: true, force: true });
   }
   return outcome;
 }
@@ -37964,19 +40275,19 @@ class Compressor {
     this.start();
   }
   sweep(callsDir) {
-    if (!existsSync10(callsDir))
+    if (!existsSync13(callsDir))
       return;
     const found = [];
-    for (const name of readdirSync6(callsDir)) {
+    for (const name of readdirSync7(callsDir)) {
       if (callId(name) === null)
         continue;
-      const dir = join15(callsDir, name);
+      const dir = join19(callsDir, name);
       if (dir === this.current || this.queue.includes(dir))
         continue;
       try {
         if (!statSync8(dir).isDirectory() || notCompressible(dir) !== null || rawStreams(dir).length === 0)
           continue;
-        found.push({ dir, start: recordingStart(dir, readJson(join15(dir, "done.json")) ?? {}) ?? Number.MAX_SAFE_INTEGER });
+        found.push({ dir, start: recordingStart(dir, readJson(join19(dir, "done.json")) ?? {}) ?? Number.MAX_SAFE_INTEGER });
       } catch (error) {
         this.o.log(`compression skipped ${name}: ${String(error)}`);
       }
@@ -38038,11 +40349,11 @@ var init_compress = __esm(() => {
       }
     },
     dir(path) {
-      const fd = openSync9(path, "r");
+      const fd = openSync10(path, "r");
       try {
         fsyncSync4(fd);
       } finally {
-        closeSync9(fd);
+        closeSync10(fd);
       }
     }
   };
@@ -38050,7 +40361,7 @@ var init_compress = __esm(() => {
 
 // src/recorder/disk.ts
 import { statfsSync } from "fs";
-import { dirname as dirname7 } from "path";
+import { dirname as dirname8 } from "path";
 function diskThresholds(env = process.env) {
   const bytes = (value, fallback) => {
     const n = value === undefined || value.trim() === "" ? NaN : Number(value);
@@ -38073,11 +40384,11 @@ class Disk {
   }
   measure() {
     const statfs = this.o.statfs ?? ((path) => statfsSync(path));
-    for (let path = this.o.path;; path = dirname7(path)) {
+    for (let path = this.o.path;; path = dirname8(path)) {
       try {
         return statfs(path);
       } catch {
-        if (dirname7(path) === path)
+        if (dirname8(path) === path)
           return null;
       }
     }
@@ -38134,8 +40445,8 @@ var DISK_LOW_BYTES = 5000000000, DISK_CRITICAL_BYTES = 1e9, FRESH_MS = 5000, lev
 var init_disk = () => {};
 
 // src/recorder/extension-tracker.ts
-import { mkdirSync as mkdirSync9 } from "fs";
-import { dirname as dirname8 } from "path";
+import { mkdirSync as mkdirSync10 } from "fs";
+import { dirname as dirname9 } from "path";
 
 class ExtensionTracker {
   o;
@@ -38191,7 +40502,7 @@ class ExtensionTracker {
     if (!force && now - this.flushedAt < FLUSH_EVERY_MS)
       return;
     try {
-      mkdirSync9(dirname8(this.o.file), { recursive: true });
+      mkdirSync10(dirname9(this.o.file), { recursive: true });
       const unverified = this.unverified();
       writeJsonAtomic2(this.o.file, {
         ...this.last ?? { build: null, origin: null },
@@ -38258,20 +40569,20 @@ var init_extension_tracker = __esm(() => {
 });
 
 // src/recorder/finish.ts
-import { existsSync as existsSync11, readdirSync as readdirSync7, rmSync as rmSync9, statSync as statSync9 } from "fs";
-import { join as join16 } from "path";
+import { existsSync as existsSync14, readdirSync as readdirSync8, rmSync as rmSync12, statSync as statSync9 } from "fs";
+import { join as join20 } from "path";
 function voicedAfter(index, since, before = Infinity) {
   return readLines(index).some((b) => (b.received ?? 0) >= since && (typeof b.t0 !== "number" || b.t0 < before) && Array.isArray(b.rms) && b.rms.some((r) => typeof r === "number" && r > VOICE_RMS));
 }
 function voicedSince(dir, since, before = Infinity) {
-  return readdirSync7(dir).some((file) => STREAM_INDEX.test(file) && voicedAfter(join16(dir, file), since, before));
+  return readdirSync8(dir).some((file) => STREAM_INDEX.test(file) && voicedAfter(join20(dir, file), since, before));
 }
 function captionsSince(dir, since, before = Infinity) {
   const said = (item) => {
     const t = item?.t;
     return !(typeof t === "number" && t >= before);
   };
-  return readLines(join16(dir, "events.jsonl")).some((e) => e.name === "meet.captions" && (e.received ?? 0) >= since && Array.isArray(e.data?.items) && e.data.items.some(said));
+  return readLines(join20(dir, "events.jsonl")).some((e) => e.name === "meet.captions" && (e.received ?? 0) >= since && Array.isArray(e.data?.items) && e.data.items.some(said));
 }
 function pruneUnused(dir, used, since, before = Infinity) {
   const keep2 = new Set(used);
@@ -38279,26 +40590,26 @@ function pruneUnused(dir, used, since, before = Infinity) {
   const kept = [];
   let bytes = 0;
   const files = new Map;
-  for (const file of readdirSync7(dir).sort()) {
+  for (const file of readdirSync8(dir).sort()) {
     const key2 = STREAM_AUDIO.exec(file)?.[1];
     if (key2 !== undefined && !keep2.has(key2))
       files.set(key2, [...files.get(key2) ?? [], file]);
   }
   for (const [key2, audio] of files) {
-    if (voicedAfter(join16(dir, `${key2}.jsonl`), since, before)) {
+    if (voicedAfter(join20(dir, `${key2}.jsonl`), since, before)) {
       kept.push(key2);
       continue;
     }
     for (const file of audio) {
-      bytes += statSync9(join16(dir, file)).size;
-      rmSync9(join16(dir, file), { force: true });
+      bytes += statSync9(join20(dir, file)).size;
+      rmSync12(join20(dir, file), { force: true });
     }
     streams.push(key2);
   }
-  const earlier = readJson(join16(dir, PRUNED_FILE));
+  const earlier = readJson(join20(dir, PRUNED_FILE));
   const still = (Array.isArray(earlier?.streams) ? earlier.streams : []).filter((key2) => typeof key2 === "string" && !keep2.has(key2) && !hasStreamAudio(dir, key2));
   const total = bytes + (finite(earlier?.bytes) ?? 0);
-  writeJsonAtomic2(join16(dir, PRUNED_FILE), { at: new Date().toISOString(), streams: [...new Set([...still, ...streams])].sort(), bytes: total });
+  writeJsonAtomic2(join20(dir, PRUNED_FILE), { at: new Date().toISOString(), streams: [...new Set([...still, ...streams])].sort(), bytes: total });
   return { streams, bytes, kept };
 }
 
@@ -38322,8 +40633,8 @@ class Finisher {
     this.noticeSuspend(now);
     let pages = [];
     try {
-      if (existsSync11(this.o.callsDir))
-        pages = readdirSync7(this.o.callsDir);
+      if (existsSync14(this.o.callsDir))
+        pages = readdirSync8(this.o.callsDir);
     } catch (error) {
       this.o.log(`sweep failed: ${String(error)}`);
     }
@@ -38354,12 +40665,12 @@ class Finisher {
     this.o.log(`the service was suspended for about ${Math.round(ms / 60000)} min (the laptop slept): the open calls' silence and grace resume from before it`);
   }
   due(page, now) {
-    const dir = join16(this.o.callsDir, page);
-    if (!statSync9(dir).isDirectory() || existsSync11(join16(dir, "done.json")))
+    const dir = join20(this.o.callsDir, page);
+    if (!statSync9(dir).isDirectory() || existsSync14(join20(dir, "done.json")))
       return false;
     if ((this.held.get(page) ?? 0) > now)
       return false;
-    const retry = readJson(join16(dir, "attempts.json"));
+    const retry = readJson(join20(dir, "attempts.json"));
     if (retry?.nextAt !== undefined && now < retry.nextAt)
       return false;
     const state = this.o.ingest.activityOf(page);
@@ -38413,7 +40724,7 @@ class Finisher {
     }
   }
   async finish(page) {
-    const dir = join16(this.o.callsDir, page);
+    const dir = join20(this.o.callsDir, page);
     const started = Date.now();
     const { apiKey, selfName, language, stt } = this.o.config();
     if (apiKey === null) {
@@ -38424,15 +40735,15 @@ class Finisher {
     }
     this.keyWarned = false;
     const key2 = sttFingerprint(stt ?? DEFAULT_STT, apiKey);
-    const previous = readJson(join16(dir, "attempts.json"));
+    const previous = readJson(join20(dir, "attempts.json"));
     const attempt = (previous?.n ?? 0) + 1;
     const counted = countedAttempts(previous) + 1;
-    const numbers = readJson(join16(dir, "part.json"));
+    const numbers = readJson(join20(dir, "part.json"));
     const part = numbers?.part ?? 1;
     const meetingPart = typeof numbers?.meetingPart === "number" && numbers.meetingPart !== part ? numbers.meetingPart : undefined;
     this.o.log(`finishing ${page} (part ${part}, attempt ${attempt}${counted !== attempt ? `, ${counted} counted` : ""})`);
-    const stale = join16(dir, NEXT_PART_DIR);
-    if (existsSync11(stale) || existsSync11(join16(dir, OWN_PART_DIR))) {
+    const stale = join20(dir, NEXT_PART_DIR);
+    if (existsSync14(stale) || existsSync14(join20(dir, OWN_PART_DIR))) {
       this.o.ingest.discardNext({ dir: stale });
       this.o.log(`dropped the next part of ${page} an attempt cut short left (${NEXT_PART_DIR})`);
     }
@@ -38461,7 +40772,7 @@ class Finisher {
         this.o.log(`voice from before the leave of ${page} arrived while finishing it (the tab's backlog); it will be finished again with that included`);
         return;
       }
-      const events = readLines(join16(dir, "events.jsonl"));
+      const events = readLines(join20(dir, "events.jsonl"));
       const change = meetingChange(events);
       if (change !== null && (change.received ?? 0) >= started && result.next?.from !== change.t) {
         this.o.log(`another meeting was joined in the same tab while ${page} was finished; it will be finished again, that meeting a part of its own`);
@@ -38484,17 +40795,17 @@ class Finisher {
     }
   }
   record(page, dir, part, result, started, prepared = null) {
-    writeJsonAtomic2(join16(dir, "debug.json"), result.debug, true);
-    const renamed = latestCallTitle(partEvents(readLines(join16(dir, "events.jsonl")), result.next));
+    writeJsonAtomic2(join20(dir, "debug.json"), result.debug, true);
+    const renamed = latestCallTitle(partEvents(readLines(join20(dir, "events.jsonl")), result.next));
     if (result.transcript !== null && renamed !== null)
       result.transcript.title = renamed;
     if (result.transcript !== null)
       writeTranscript(dir, result.transcript);
-    if (result.status === "published" && !existsSync11(join16(dir, "db.json")))
-      writeJsonAtomic2(join16(dir, "db.json"), { pending: true });
+    if (result.status === "published" && !existsSync14(join20(dir, "db.json")))
+      writeJsonAtomic2(join20(dir, "db.json"), { pending: true });
     const callStartMs = finite(result.debug.callStartMs);
     const done = { status: result.status, part, turns: result.transcript?.turns.length ?? 0, sttGaps: result.sttGaps, published: null, ms: Date.now() - started };
-    writeJsonAtomic2(join16(dir, "done.json"), callStartMs === null ? done : { ...done, callStartMs });
+    writeJsonAtomic2(join20(dir, "done.json"), callStartMs === null ? done : { ...done, callStartMs });
     const at = prepared === null ? dir : this.o.ingest.continueWith(prepared);
     if (result.status === "not_joined" && !this.keepsAudio(page, at)) {
       const maybe = lobbyMayBeCall(at);
@@ -38512,6 +40823,13 @@ class Finisher {
       this.o.log(`could not queue ${page} for compression: ${String(error)}`);
     }
     this.o.log(`finished ${page}: ${result.status}, ${result.transcript?.turns.length ?? 0} turns in ${Date.now() - started} ms`);
+    if (result.status === "published" || result.status === "empty") {
+      try {
+        this.o.onFinished?.(at);
+      } catch (error) {
+        this.o.log(`after publishing ${page}: ${String(error)}`);
+      }
+    }
     try {
       this.o.onRecorded?.(page, at, result.status);
     } catch (error) {
@@ -38519,7 +40837,7 @@ class Finisher {
     }
   }
   keepsAudio(page, dir) {
-    if (!existsSync11(join16(dir, "keep-audio")))
+    if (!existsSync14(join20(dir, "keep-audio")))
       return false;
     this.o.log(`kept all audio of ${page}: keep-audio`);
     return true;
@@ -38530,7 +40848,7 @@ class Finisher {
       return;
     }
     try {
-      if (used.length === 0 && !readdirSync7(dir).some((file) => STREAM_AUDIO.test(file)))
+      if (used.length === 0 && !readdirSync8(dir).some((file) => STREAM_AUDIO.test(file)))
         return;
       const { streams, bytes, kept } = pruneUnused(dir, used, started, before);
       if (kept.length > 0)
@@ -38561,7 +40879,7 @@ class Finisher {
     const text = unreachable ? `transcription service unreachable (${error.failed} STT request(s) failed)` : String(error);
     try {
       if (delay === undefined) {
-        writeJsonAtomic2(join16(dir, "done.json"), { status: "failed", error: String(error), attempts: attempt });
+        writeJsonAtomic2(join20(dir, "done.json"), { status: "failed", error: String(error), attempts: attempt });
         this.o.log(`finish failed for ${page} for good after ${attempt} attempts: ${String(error)}`);
         return;
       }
@@ -38574,7 +40892,7 @@ class Finisher {
         ...refused ? { account: true } : {},
         ...unreachable ? { unreachable: true } : {}
       };
-      writeJsonAtomic2(join16(dir, "attempts.json"), attempts);
+      writeJsonAtomic2(join20(dir, "attempts.json"), attempts);
       this.o.log(refused ? `finish of ${page} failed (attempt ${attempt}, not counted): the provider refused the key or the balance; it waits for the key (tried again once it works, at the latest in ${Math.round(delay / 3600000)} h): ${String(error)}` : unreachable ? `finish of ${page} failed (attempt ${attempt}): the transcription service was unreachable for most of the call; retrying in ${Math.round(delay / 3600000)} h, never published with holes that large: ${String(error)}` : `finish of ${page} failed (attempt ${attempt}), retrying in ${Math.round(delay / 60000)} min: ${String(error)}`);
     } catch (writeError) {
       if (isDiskFull(writeError))
@@ -38593,7 +40911,7 @@ class Finisher {
   }
   forgetWait(page, dir) {
     this.held.delete(page);
-    const path = join16(dir, "attempts.json");
+    const path = join20(dir, "attempts.json");
     const previous = readJson(path);
     if (previous === null || previous.nextAt === undefined)
       return;
@@ -38640,11 +40958,11 @@ __export(exports_job, {
   FINISH_CHILD_FLAG: () => FINISH_CHILD_FLAG,
   ENTRY_ENV: () => ENTRY_ENV
 });
-import { existsSync as existsSync12, realpathSync } from "fs";
+import { existsSync as existsSync15, realpathSync } from "fs";
 import { basename as basename7, isAbsolute as isAbsolute4 } from "path";
 function defaultChildEntry(env = process.env, script = process.argv[1] ?? Bun.main) {
   const entry = env[ENTRY_ENV]?.trim();
-  if (entry && isAbsolute4(entry) && existsSync12(entry))
+  if (entry && isAbsolute4(entry) && existsSync15(entry))
     return entry;
   try {
     return realpathSync(script);
@@ -38789,22 +41107,615 @@ var init_job = __esm(() => {
   };
 });
 
+// src/db/schema.sql
+var schema_default = `-- \`calls\` as it first shipped. Every later column is appended by migrate() from ADDED_CALL_COLUMNS in
+-- src/db/index.ts (ALTER TABLE ADD COLUMN), so a fresh database and a migrated old one have the same columns:
+--   action_items, summary_model, summarized_at, summary_error, indexed_at, indexed_hash,
+--   promises_pushed_at, promises_error (inert since v9: nothing reads or writes them),
+--   v9: source, language, meeting_code, hidden, hidden_reason, duplicate_of, transcript_hash, summary_hash,
+--       summary_attempts, summary_next_at, summary_error_kind, summary_usage, gaps
+--   v11: summary_redo, summarized_redo
+-- sentences.kind (v10) is in the CREATE TABLE below for fresh databases and ALTER-added to older tables by migrate().
+-- fireflies_created_at holds any source's creation time (MeetingTranscript.sourceCreatedAt). Columns are never
+-- dropped or renamed in the release that stops using them: an older version must still run on a newer schema.
+CREATE TABLE IF NOT EXISTS calls (
+  id                   TEXT PRIMARY KEY,
+  title                TEXT,
+  meeting_date         TEXT,
+  duration             REAL,
+  host_email           TEXT,
+  organizer_email      TEXT,
+  meeting_link         TEXT,
+  calendar_type        TEXT,
+  transcript_url       TEXT,
+  overview             TEXT,
+  short_summary        TEXT,
+  summary_json         TEXT,
+  fireflies_created_at TEXT,
+  synced_at            TEXT
+);
+
+CREATE TABLE IF NOT EXISTS speakers (
+  call_id    TEXT NOT NULL,
+  speaker_id INTEGER NOT NULL,
+  name       TEXT,
+  PRIMARY KEY (call_id, speaker_id)
+);
+
+CREATE TABLE IF NOT EXISTS sentences (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  call_id      TEXT NOT NULL,
+  idx          INTEGER NOT NULL,
+  speaker_id   INTEGER,
+  speaker_name TEXT,
+  text         TEXT NOT NULL,
+  start_time   REAL,
+  end_time     REAL,
+  sentiment    TEXT,
+  -- NULL for speech; 'chat' or 'chat_private' for a message typed into the call's chat (v10). Appended last, so a
+  -- fresh table and an ALTER-migrated one have the same column order.
+  kind         TEXT,
+  UNIQUE (call_id, idx)
+);
+CREATE INDEX IF NOT EXISTS idx_sentences_call ON sentences (call_id, idx);
+CREATE INDEX IF NOT EXISTS idx_sentences_speaker ON sentences (speaker_name);
+
+CREATE TABLE IF NOT EXISTS participants (
+  call_id TEXT NOT NULL,
+  email   TEXT,
+  name    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_participants_call ON participants (call_id);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+  id              INTEGER PRIMARY KEY CHECK (id = 1),
+  last_synced_at  TEXT
+);
+INSERT OR IGNORE INTO sync_state (id, last_synced_at) VALUES (1, NULL);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS sentences_fts USING fts5(
+  text,
+  content='sentences',
+  content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS sentences_ai AFTER INSERT ON sentences BEGIN
+  INSERT INTO sentences_fts(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sentences_ad AFTER DELETE ON sentences BEGIN
+  INSERT INTO sentences_fts(sentences_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sentences_au AFTER UPDATE ON sentences BEGIN
+  INSERT INTO sentences_fts(sentences_fts, rowid, text) VALUES ('delete', old.id, old.text);
+  INSERT INTO sentences_fts(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS sentences_trigram USING fts5(
+  text,
+  content='sentences',
+  content_rowid='id',
+  tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS sentences_trigram_ai AFTER INSERT ON sentences BEGIN
+  INSERT INTO sentences_trigram(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sentences_trigram_ad AFTER DELETE ON sentences BEGIN
+  INSERT INTO sentences_trigram(sentences_trigram, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sentences_trigram_au AFTER UPDATE ON sentences BEGIN
+  INSERT INTO sentences_trigram(sentences_trigram, rowid, text) VALUES ('delete', old.id, old.text);
+  INSERT INTO sentences_trigram(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS calls_fts USING fts5(
+  call_id UNINDEXED,
+  content
+);
+
+CREATE TRIGGER IF NOT EXISTS calls_fts_ai AFTER INSERT ON calls BEGIN
+  INSERT INTO calls_fts(call_id, content)
+  VALUES (new.id, coalesce(new.title,'')||' '||coalesce(new.overview,'')||' '||coalesce(new.short_summary,'')||' '||coalesce(new.action_items,'')||' '||coalesce(new.summary_json,''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS calls_fts_ad AFTER DELETE ON calls BEGIN
+  DELETE FROM calls_fts WHERE call_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS calls_fts_au AFTER UPDATE OF id, title, overview, short_summary, action_items, summary_json ON calls BEGIN
+  DELETE FROM calls_fts WHERE call_id = old.id;
+  INSERT INTO calls_fts(call_id, content)
+  VALUES (new.id, coalesce(new.title,'')||' '||coalesce(new.overview,'')||' '||coalesce(new.short_summary,'')||' '||coalesce(new.action_items,'')||' '||coalesce(new.summary_json,''));
+END;
+
+-- Semantic vectors (round 7): stored as Float32Array BLOBs, searched in-process.
+CREATE TABLE IF NOT EXISTS chunks (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  call_id    TEXT NOT NULL,
+  idx_from   INTEGER NOT NULL,
+  idx_to     INTEGER NOT NULL,
+  start_time REAL,
+  end_time   REAL,
+  embedding  BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chunks_call ON chunks (call_id);
+
+CREATE TABLE IF NOT EXISTS summary_vectors (
+  call_id   TEXT PRIMARY KEY,
+  embedding BLOB NOT NULL
+);
+
+-- Headline vector (round 12): title-only embedding per call, a non-diluted
+-- "this is the call" signal. Searched in-process like chunks/bullets.
+CREATE TABLE IF NOT EXISTS headline_vectors (
+  call_id   TEXT PRIMARY KEY,
+  embedding BLOB NOT NULL
+);
+
+-- Per-bullet summary vectors (round 12): one vector per summary bullet, so a
+-- focused topic isn't diluted by the whole overview. summary_vectors (whole)
+-- stays for find_related_calls; these are for search.
+CREATE TABLE IF NOT EXISTS summary_bullets (
+  call_id   TEXT NOT NULL,
+  ord       INTEGER NOT NULL,
+  embedding BLOB NOT NULL,
+  PRIMARY KEY (call_id, ord)
+);
+CREATE INDEX IF NOT EXISTS idx_summary_bullets_call ON summary_bullets (call_id);
+
+CREATE TABLE IF NOT EXISTS embed_meta (
+  id          INTEGER PRIMARY KEY CHECK (id = 1),
+  model       TEXT,
+  dim         INTEGER,
+  vec_version INTEGER NOT NULL DEFAULT 0,
+  -- Provider that built the index (voyage/openai). NULL = record from before schema 8:
+  -- provider unknown, index considered compatible with any provider. In old databases
+  -- ALTER adds the column at the end: append new columns only, so column order stays
+  -- the same in fresh and migrated databases.
+  provider    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS query_cache (
+  query     TEXT NOT NULL,
+  model     TEXT NOT NULL,
+  embedding BLOB NOT NULL,
+  PRIMARY KEY (query, model)
+);
+
+-- Note: the idx_calls_meeting_date / idx_calls_summarized / idx_calls_hidden indexes
+-- live in migrate(), guarded by column existence \u2014 a pre-existing \`calls\` table may
+-- lack those columns (CREATE TABLE IF NOT EXISTS is a no-op there).
+`;
+var init_schema2 = () => {};
+
+// src/db/index.ts
+import { Database } from "bun:sqlite";
+import { mkdirSync as mkdirSync11 } from "fs";
+import { dirname as dirname10 } from "path";
+function openDb(path, opts = {}) {
+  if (path !== ":memory:" && path !== "") {
+    mkdirSync11(dirname10(path), { recursive: true });
+  }
+  const busyTimeoutMs = Math.max(0, Math.round(opts.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS));
+  const db = new Database(path);
+  try {
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+    enableWal(db, busyTimeoutMs);
+    db.exec("PRAGMA foreign_keys = ON;");
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  return db;
+}
+function enableWal(db, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;; ) {
+    try {
+      db.exec("PRAGMA journal_mode = WAL;");
+      return;
+    } catch (error) {
+      if (!isBusy(error) || Date.now() > deadline)
+        throw error;
+      Bun.sleepSync(10 + Math.random() * 40);
+    }
+  }
+}
+function openDbReadonly(path) {
+  const db = new Database(path, { readonly: true });
+  db.exec("PRAGMA busy_timeout = 5000;");
+  return db;
+}
+function meetingCodeFromLink(link) {
+  if (!link)
+    return null;
+  let url;
+  try {
+    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//iu.test(link) ? link : `https://${link}`);
+  } catch {
+    return null;
+  }
+  if (url.hostname.toLowerCase() !== "meet.google.com")
+    return null;
+  const segment = url.pathname.split("/").filter((part) => part.trim() !== "").at(-1)?.trim().toLowerCase() ?? "";
+  return /^[a-z]{3}-[a-z]{4}-[a-z]{3}$/u.test(segment) ? segment : null;
+}
+function migrate(db, opts = {}) {
+  const log2 = opts.log ?? ((line) => console.error(line));
+  if (db.inTransaction)
+    return migrateSteps(db, log2);
+  const current = userVersion(db);
+  if (current > CURRENT_SCHEMA_VERSION) {
+    log2(`database schema ${current} is newer than this version of meet-assistant (${CURRENT_SCHEMA_VERSION}); leaving it as it is`);
+    return { from: current, to: current, newer: true };
+  }
+  if (current === CURRENT_SCHEMA_VERSION && upToDate(db))
+    return { from: current, to: current, newer: false };
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = migrateSteps(db, log2);
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
+    throw error;
+  }
+}
+function upToDate(db) {
+  const tables = new Set(db.query("SELECT name FROM sqlite_master WHERE type IN ('table','index')").all().map((r) => r.name));
+  if (!tables.has("calls") || !tables.has("idx_calls_hidden"))
+    return false;
+  const columns = columnsOf(db, "calls");
+  return ADDED_CALL_COLUMNS.every((col) => columns.has(col.name));
+}
+function userVersion(db) {
+  return db.query("PRAGMA user_version").get().user_version;
+}
+function columnsOf(db, table) {
+  return new Set(db.query(`PRAGMA table_info(${table})`).all().map((c) => c.name));
+}
+function migrateSteps(db, log2) {
+  const before = userVersion(db);
+  if (before > CURRENT_SCHEMA_VERSION) {
+    log2(`database schema ${before} is newer than this version of meet-assistant (${CURRENT_SCHEMA_VERSION}); leaving it as it is`);
+    return { from: before, to: before, newer: true };
+  }
+  if (before < 12)
+    db.exec("DROP TRIGGER IF EXISTS calls_fts_au");
+  db.exec(schema_default);
+  const existing = columnsOf(db, "calls");
+  for (const col of ADDED_CALL_COLUMNS) {
+    if (!existing.has(col.name))
+      db.exec(`ALTER TABLE calls ADD COLUMN ${col.name} ${col.decl}`);
+  }
+  const cols = columnsOf(db, "calls");
+  if (cols.has("meeting_date")) {
+    db.exec("CREATE INDEX IF NOT EXISTS idx_calls_meeting_date ON calls (meeting_date DESC);");
+    if (cols.has("summarized_at")) {
+      db.exec("CREATE INDEX IF NOT EXISTS idx_calls_summarized ON calls (summarized_at, meeting_date);");
+    }
+    if (cols.has("hidden")) {
+      db.exec("CREATE INDEX IF NOT EXISTS idx_calls_hidden ON calls (hidden, meeting_date DESC);");
+    }
+  }
+  const version = before;
+  if (version < 1) {
+    db.exec("UPDATE calls SET overview = NULL, short_summary = NULL, summary_json = NULL");
+    db.exec("PRAGMA user_version = 1");
+  }
+  if (version < 2) {
+    db.exec("DELETE FROM calls_fts");
+    db.exec(`INSERT INTO calls_fts(call_id, content)
+       SELECT id, coalesce(title,'')||' '||coalesce(overview,'')||' '||coalesce(short_summary,'')||' '||coalesce(action_items,'')||' '||coalesce(summary_json,'') FROM calls`);
+    db.exec("PRAGMA user_version = 2");
+  }
+  if (version < 3) {
+    db.exec("INSERT INTO sentences_trigram(sentences_trigram) VALUES('rebuild')");
+    db.exec("PRAGMA user_version = 3");
+  }
+  if (version < 4) {
+    db.exec("PRAGMA user_version = 4");
+  }
+  if (version < 5) {
+    db.exec("PRAGMA user_version = 5");
+  }
+  if (version < 6) {
+    if (!columnsOf(db, "embed_meta").has("vec_version"))
+      db.exec("ALTER TABLE embed_meta ADD COLUMN vec_version INTEGER NOT NULL DEFAULT 0");
+    db.exec("PRAGMA user_version = 6");
+  }
+  if (version < 7) {
+    db.exec("PRAGMA user_version = 7");
+  }
+  if (version < 8) {
+    if (!columnsOf(db, "embed_meta").has("provider"))
+      db.exec("ALTER TABLE embed_meta ADD COLUMN provider TEXT");
+    db.exec("PRAGMA user_version = 8");
+  }
+  if (version < 9) {
+    db.exec("UPDATE calls SET source = 'fireflies' WHERE source IS NULL AND instr(id, ':') = 0");
+    db.exec("UPDATE calls SET source = 'files' WHERE source IS NULL AND id LIKE 'local:%'");
+    if (cols.has("meeting_link")) {
+      const links = db.query("SELECT id, meeting_link FROM calls WHERE meeting_code IS NULL AND meeting_link IS NOT NULL").all();
+      const setCode = db.prepare("UPDATE calls SET meeting_code = ? WHERE id = ?");
+      for (const row of links) {
+        const code = meetingCodeFromLink(row.meeting_link);
+        if (code !== null)
+          setCode.run(code, row.id);
+      }
+    }
+    db.exec("PRAGMA user_version = 9");
+  }
+  if (version < 10) {
+    if (!columnsOf(db, "sentences").has("kind"))
+      db.exec("ALTER TABLE sentences ADD COLUMN kind TEXT");
+    db.exec("PRAGMA user_version = 10");
+  }
+  if (version < 11)
+    db.exec("PRAGMA user_version = 11");
+  if (version < 12) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS archive_identity (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        token TEXT NOT NULL
+      );
+      INSERT OR IGNORE INTO archive_identity (id, token) VALUES (1, lower(hex(randomblob(16))));
+      CREATE TRIGGER IF NOT EXISTS calls_deletion_token AFTER INSERT ON calls
+      BEGIN
+        UPDATE calls SET deletion_token = lower(hex(randomblob(16))) WHERE id = new.id;
+      END;
+      UPDATE calls SET deletion_token = lower(hex(randomblob(16))) WHERE deletion_token IS NULL;
+      PRAGMA user_version = 12;
+    `);
+  }
+  return { from: before, to: CURRENT_SCHEMA_VERSION, newer: false };
+}
+var CURRENT_SCHEMA_VERSION = 12, DEFAULT_BUSY_TIMEOUT_MS = 5000, isBusy = (error) => error?.code === "SQLITE_BUSY", ADDED_CALL_COLUMNS;
+var init_db = __esm(() => {
+  init_schema2();
+  ADDED_CALL_COLUMNS = [
+    { name: "action_items", decl: "TEXT" },
+    { name: "summary_model", decl: "TEXT" },
+    { name: "summarized_at", decl: "TEXT" },
+    { name: "summary_error", decl: "TEXT" },
+    { name: "indexed_at", decl: "TEXT" },
+    { name: "indexed_hash", decl: "TEXT" },
+    { name: "promises_pushed_at", decl: "TEXT" },
+    { name: "promises_error", decl: "TEXT" },
+    { name: "source", decl: "TEXT" },
+    { name: "language", decl: "TEXT" },
+    { name: "meeting_code", decl: "TEXT" },
+    { name: "hidden", decl: "INTEGER NOT NULL DEFAULT 0" },
+    { name: "hidden_reason", decl: "TEXT" },
+    { name: "duplicate_of", decl: "TEXT" },
+    { name: "transcript_hash", decl: "TEXT" },
+    { name: "summary_hash", decl: "TEXT" },
+    { name: "summary_attempts", decl: "INTEGER NOT NULL DEFAULT 0" },
+    { name: "summary_next_at", decl: "TEXT" },
+    { name: "summary_error_kind", decl: "TEXT" },
+    { name: "summary_usage", decl: "TEXT" },
+    { name: "gaps", decl: "TEXT" },
+    { name: "summary_redo", decl: "TEXT" },
+    { name: "summarized_redo", decl: "TEXT" },
+    { name: "deletion_token", decl: "TEXT" }
+  ];
+});
+
+// src/db/repository.ts
+import { createHash as createHash8 } from "crypto";
+function transcriptHash(turns) {
+  const hash = createHash8("sha256");
+  for (const t of turns)
+    hash.update(JSON.stringify([t.speakerName, t.text, t.startTime])).update(`
+`);
+  return hash.digest("hex");
+}
+function upsertTranscript(db, t, syncedAt) {
+  const run = db.transaction(() => {
+    const meetingCode = t.meetingCode !== undefined ? t.meetingCode : meetingCodeFromLink(t.meetingLink);
+    db.prepare(`INSERT INTO calls (id, title, meeting_date, duration, host_email, organizer_email,
+        meeting_link, calendar_type, transcript_url, fireflies_created_at, synced_at,
+        source, language, meeting_code, gaps)
+       VALUES ($id, $title, $meeting_date, $duration, $host_email, $organizer_email,
+        $meeting_link, $calendar_type, $transcript_url, $fireflies_created_at, $synced_at,
+        $source, $language, $meeting_code, $gaps)
+       ON CONFLICT(id) DO UPDATE SET
+        title=excluded.title, meeting_date=excluded.meeting_date, duration=excluded.duration,
+        host_email=excluded.host_email, organizer_email=excluded.organizer_email,
+        meeting_link=excluded.meeting_link, calendar_type=excluded.calendar_type,
+        transcript_url=excluded.transcript_url, synced_at=excluded.synced_at,
+        source=coalesce(excluded.source, calls.source), language=coalesce(excluded.language, calls.language),
+        meeting_code=coalesce(excluded.meeting_code, calls.meeting_code), gaps=coalesce(excluded.gaps, calls.gaps)`).run({
+      $id: t.id,
+      $title: t.title,
+      $meeting_date: t.meetingDate,
+      $duration: t.duration,
+      $host_email: t.hostEmail,
+      $organizer_email: t.organizerEmail,
+      $meeting_link: t.meetingLink,
+      $calendar_type: t.calendarType,
+      $transcript_url: t.sourceUrl,
+      $fireflies_created_at: t.sourceCreatedAt,
+      $synced_at: syncedAt,
+      $source: t.source ?? null,
+      $language: t.language ?? null,
+      $meeting_code: meetingCode ?? null,
+      $gaps: t.gaps === undefined || t.gaps === null ? null : JSON.stringify(t.gaps)
+    });
+    if (!t.turns.length)
+      return;
+    db.prepare("DELETE FROM speakers WHERE call_id = ?").run(t.id);
+    db.prepare("DELETE FROM participants WHERE call_id = ?").run(t.id);
+    db.prepare("DELETE FROM sentences WHERE call_id = ?").run(t.id);
+    const insSpeaker = db.prepare("INSERT OR IGNORE INTO speakers (call_id, speaker_id, name) VALUES (?, ?, ?)");
+    for (const s of t.speakers)
+      insSpeaker.run(t.id, s.id, s.name);
+    const insPart = db.prepare("INSERT INTO participants (call_id, email, name) VALUES (?, ?, ?)");
+    for (const p of t.participants)
+      insPart.run(t.id, p.email, p.name);
+    const insSent = db.prepare(`INSERT INTO sentences (call_id, idx, speaker_id, speaker_name, text, start_time, end_time, sentiment, kind)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (const s of t.turns) {
+      insSent.run(t.id, s.index, s.speakerId, s.speakerName, s.text, s.startTime, s.endTime, s.sentiment, s.kind ?? null);
+    }
+    db.prepare(`UPDATE calls SET
+         summary_attempts = CASE WHEN transcript_hash IS $hash THEN summary_attempts ELSE 0 END,
+         summary_next_at = CASE WHEN transcript_hash IS $hash THEN summary_next_at ELSE NULL END,
+         summary_error_kind = CASE WHEN transcript_hash IS $hash THEN summary_error_kind ELSE NULL END,
+         summary_error = CASE WHEN transcript_hash IS $hash THEN summary_error ELSE NULL END,
+         transcript_hash = $hash
+       WHERE id = $id`).run({ $hash: transcriptHash(t.turns), $id: t.id });
+  });
+  run();
+}
+var init_repository = __esm(() => {
+  init_db();
+});
+
 // src/recorder/remove.ts
-import { existsSync as existsSync13, readdirSync as readdirSync8, renameSync as renameSync8 } from "fs";
+import { createHash as createHash9 } from "crypto";
+import { lstatSync as lstatSync8, mkdtempSync as mkdtempSync2, readdirSync as readdirSync9, renameSync as renameSync9, rmSync as rmSync13 } from "fs";
 import { rm as rm3 } from "fs/promises";
-import { join as join17 } from "path";
+import { basename as basename8, join as join21 } from "path";
+function trackProblem(callsDir, name, message, log2) {
+  let issues = problems.get(callsDir);
+  if (message === null) {
+    issues?.delete(name);
+    if (issues?.size === 0)
+      problems.delete(callsDir);
+    return;
+  }
+  if (!issues)
+    problems.set(callsDir, issues = new Map);
+  if (issues.get(name) !== message)
+    log2(message);
+  issues.set(name, message);
+}
 function erase(dir, log2) {
   return rm3(dir, { recursive: true, force: true }).catch((error) => {
     log2(`could not remove ${dir}: ${String(error)}`);
   });
 }
-function removeCall(o, id, startedAt) {
+function entry(path) {
+  return lstatSync8(path, { throwIfNoEntry: false });
+}
+function directoryExists(path) {
+  const stat = entry(path);
+  if (stat === undefined)
+    return false;
+  if (!stat.isDirectory())
+    throw new Error(`Expected a real directory at ${path}`);
+  return true;
+}
+function journal(stage) {
+  if (!directoryExists(stage))
+    throw new Error("Missing operation directory");
+  const path = join21(stage, DELETION_JOURNAL);
+  if (!entry(path)?.isFile())
+    throw new Error("Expected a regular deletion journal");
+  const data = readJson(path);
+  if (data && typeof data.at === "number" && Number.isSafeInteger(data.at)) {
+    if (data.version === 3) {
+      const { members, database } = data;
+      if (Array.isArray(members) && members.length > 0 && members.every((member) => member && isName(member.name) && isRecordingIdentity(member.identity)) && new Set(members.map((member) => member.name)).size === members.length && (database === null || database && isToken(database.identity) && Array.isArray(database.rows) && database.rows.length > 0 && database.rows.every((row) => row && typeof row.id === "string" && row.id.length > 0 && isToken(row.token) && isNullableString(row.source) && isNullableString(row.started) && isNullableString(row.hash)) && new Set(database.rows.map((row) => row.id)).size === database.rows.length))
+        return data;
+    } else {
+      const names = data.version === 2 && Array.isArray(data.members) ? data.members.map((member) => member?.name) : data.version === undefined ? data.names : undefined;
+      if (Array.isArray(names) && names.length > 0 && names.every(isName) && new Set(names).size === names.length) {
+        return { names, at: data.at };
+      }
+    }
+  }
+  throw new Error("Invalid deletion journal");
+}
+function rollbackRequested(stage) {
+  if (!directoryExists(stage))
+    return false;
+  const path = join21(stage, ROLLBACK);
+  const value = entry(path);
+  if (value === undefined)
+    return false;
+  if (!value.isFile() || readJson(path)?.requested !== true)
+    throw new Error("Invalid deletion rollback marker");
+  return true;
+}
+function stagedMembers(stage, data, committed) {
+  if (!directoryExists(stage))
+    throw new Error("Missing operation directory");
+  const members = "members" in data ? data.members : data.names.map((name) => ({ name, identity: null }));
+  const present = new Set(readdirSync9(stage).filter(isName));
+  const expected = new Set(members.map((member) => member.name));
+  if ([...present].some((name) => !expected.has(name)))
+    throw new Error("The operation contains an unexpected recording");
+  for (const { name, identity } of members) {
+    if (!present.has(name) && !committed)
+      continue;
+    const dir = join21(stage, name);
+    if (!directoryExists(dir) || identity !== null && recordingIdentity(dir) !== identity)
+      throw new Error(`Staged recording ${name} changed`);
+  }
+  return [...present];
+}
+function restore(callsDir, stage, data) {
+  const names = stagedMembers(stage, data, false);
+  for (const name of names) {
+    if (entry(join21(callsDir, name)))
+      throw new Error(`Could not restore ${name} over an existing entry`);
+  }
+  for (const name of names)
+    renameSync9(join21(stage, name), join21(callsDir, name));
+}
+function complete(callsDir, stage, prefix, log2) {
+  const dest = join21(callsDir, DELETED + basename8(stage).slice(prefix.length));
+  if (!directoryExists(stage))
+    throw new Error("Missing operation directory");
+  if (entry(dest))
+    throw new Error(`Deletion cleanup path already exists: ${dest}`);
+  renameSync9(stage, dest);
+  erase(dest, log2);
+}
+function drop(ingest, data) {
+  for (const { name } of data.members) {
+    ingest.forget(name);
+    if (ID.test(name))
+      ingest.drop(name, data.at);
+  }
+}
+function marker(dir) {
+  const path = join21(dir, "db.json");
+  return entry(path)?.isFile() ? readJson(path) : null;
+}
+function matchedRow(store, dir, db) {
+  if (typeof db.id !== "string" || db.pending || typeof db.error === "string" || typeof db.hash !== "string")
+    return null;
+  const row = store.row(db.id);
+  if (!row || row.source !== "recorder" || !isToken(row.token))
+    return null;
+  if (!entry(join21(dir, "transcript.json"))?.isFile())
+    return null;
+  const read2 = readTranscriptFile(dir);
+  if (!read2 || createHash9("sha256").update(read2.text).digest("hex") !== db.hash)
+    return null;
+  const transcript = read2.transcript;
+  return row.started === transcript.meetingDate && row.hash === transcriptHash(transcript.turns) ? row : null;
+}
+function removeCall(o, id, startedAt, members = [id], expected) {
+  if (!isName(id))
+    return { ok: false, status: 404, error: "not found" };
   const runtime = o.runtime();
   const summary = callSummary(o.callsDir, id, runtime);
   if (summary === null)
-    return { ok: false, status: 404, error: "not found" };
+    return expected ? changedMembership : { ok: false, status: 404, error: "not found" };
   if (startedAt !== undefined && startedAt !== summary.startedAt)
     return { ok: false, status: 412, error: "the call changed since it was listed" };
+  if (members[0] !== id)
+    return changedMembership;
   const now = (o.now ?? Date.now)();
   const recording = new Set(o.recording());
   const eligible = (name, status) => {
@@ -38814,7 +41725,7 @@ function removeCall(o, id, startedAt) {
     let ended = -Infinity;
     let inCall = -Infinity;
     for (const file of ["events.jsonl", "late-events.jsonl"]) {
-      for (const event of readLines(join17(o.callsDir, name, file))) {
+      for (const event of readLines(join21(o.callsDir, name, file))) {
         if (!Number.isFinite(event.t))
           continue;
         if (event.name === "call.joined" && !carriedJoin(event))
@@ -38832,97 +41743,312 @@ function removeCall(o, id, startedAt) {
     return !(ID.test(name) && !left && now - inCall <= IN_CALL_FRESH_MS);
   };
   const busy = { ok: false, status: 409, error: "the call or one of its copies is still recording or processing" };
-  if (!eligible(id, summary.status))
-    return busy;
-  const dbId = dbIdOf(join17(o.callsDir, id));
+  const ownership = (name) => ({
+    ok: false,
+    status: 503,
+    error: `archive ownership of recording ${name} is unresolved; retry after the database processes the recording`
+  });
+  const checkedMembers = [];
+  const rows = new Map;
+  const owners = new Map;
+  const copies = new Set;
   let store = null;
-  let duplicates = [];
-  if (dbId !== null) {
-    try {
-      store = o.store();
-      if (store === null)
-        return { ok: false, status: 503, error: "the database is not available" };
-      duplicates = store.duplicatesOf(dbId);
-    } catch (error) {
-      o.log(`could not read copies of ${id} (${dbId}): ${String(error)}`);
-      return { ok: false, status: 503, error: "the database is not available" };
-    }
-  }
-  const names = [id];
+  let database = null;
   try {
-    if (duplicates.length > 0) {
-      const copies = new Set(duplicates);
-      for (const name of readdirSync8(o.callsDir).sort()) {
-        if (name === id || !CALL_ID.test(name) || !copies.has(dbIdOf(join17(o.callsDir, name)) ?? ""))
+    for (const name of members) {
+      if (!isName(name))
+        return changedMembership;
+      const identity = recordingIdentity(join21(o.callsDir, name));
+      if (!identity)
+        return changedMembership;
+      checkedMembers.push({ name, identity });
+    }
+    if (new Set(members).size !== members.length || expected && !matchesMembership(expected, recordingMembership(checkedMembers.map((m) => m.identity)))) {
+      return changedMembership;
+    }
+    for (const { name } of checkedMembers) {
+      const dir = join21(o.callsDir, name);
+      const member = name === id ? summary : callSummary(o.callsDir, name, runtime);
+      if (!member)
+        return changedMembership;
+      if (!eligible(name, member.status))
+        return busy;
+      const db = marker(dir);
+      const published = readJson(join21(dir, "done.json"))?.status === "published" || entry(join21(dir, "transcript.json")) !== undefined;
+      if (!published && typeof db?.id !== "string")
+        continue;
+      if (db?.skipped === true && db.id === undefined && !db.pending && db.error === undefined)
+        continue;
+      if (!db || typeof db.id !== "string" || db.pending || db.error !== undefined)
+        return ownership(name);
+      store ??= o.store();
+      if (!store)
+        return { ok: false, status: 503, error: "the database is not available" };
+      const row = matchedRow(store, dir, db);
+      if (!row || owners.has(row.id))
+        return ownership(name);
+      rows.set(row.id, row);
+      owners.set(row.id, name);
+      for (const copy of store.duplicatesOf(row.id))
+        copies.add(copy);
+    }
+    if (store) {
+      for (const copy of copies) {
+        const row = store.row(copy);
+        if (!row || !isToken(row.token))
+          return ownership(copy);
+        rows.set(row.id, row);
+      }
+      const dirs = readdirSync9(o.callsDir, { withFileTypes: true }).filter((entry2) => entry2.isDirectory() && isName(entry2.name)).map((entry2) => entry2.name).sort();
+      const selected = new Set(checkedMembers.map(({ name }) => name));
+      for (const name of dirs) {
+        if (selected.has(name))
+          continue;
+        const dir = join21(o.callsDir, name);
+        const db = marker(dir);
+        const matchesMarker = typeof db?.id === "string" && rows.has(db.id);
+        const inferred = db?.id === undefined && copies.size > 0 && readJson(join21(dir, "done.json"))?.status === "published" ? recorderCallId(pageOf(name), partOf(o.callsDir, name, dirs)) : null;
+        if (!matchesMarker && (inferred === null || !copies.has(inferred) || db?.skipped === true))
+          continue;
+        if (matchesMarker && owners.has(db.id) && typeof db.error === "string")
           continue;
         const copy = callSummary(o.callsDir, name, runtime);
         if (copy === null || !eligible(name, copy.status))
           return busy;
-        names.push(name);
+        const identity = recordingIdentity(dir);
+        const row = db === null ? null : matchedRow(store, dir, db);
+        if (!identity || !row || !copies.has(row.id) || owners.has(row.id))
+          return ownership(name);
+        owners.set(row.id, name);
+        checkedMembers.push({ name, identity });
       }
+      database = { identity: store.archive(), rows: [...rows.values()] };
     }
   } catch (error) {
-    o.log(`could not read directories of ${id}: ${String(error)}`);
-    return { ok: false, status: 500, error: "could not read the call directories" };
+    o.log(`could not verify archive ownership of ${id}: ${String(error)}`);
+    return ownership(id);
   }
-  const moved2 = [];
-  const restore = () => {
-    for (const { from, to } of [...moved2].reverse()) {
-      try {
-        renameSync8(to, from);
-      } catch (error) {
-        o.log(`could not restore ${from} from ${to}: ${String(error)}`);
+  const data = { version: 3, members: checkedMembers, database, at: now };
+  const names = checkedMembers.map(({ name }) => name);
+  let preparing;
+  let committing;
+  let decided = false;
+  const cancel = () => {
+    if (!preparing)
+      return;
+    let stage = decided ? committing : preparing;
+    try {
+      if (decided) {
+        try {
+          if (!directoryExists(stage))
+            throw new Error("Missing operation directory");
+          writeJsonAtomic2(join21(stage, ROLLBACK), { requested: true });
+        } catch (error) {
+          if (entry(preparing))
+            throw error;
+          renameSync9(stage, preparing);
+          stage = preparing;
+        }
       }
+      restore(o.callsDir, stage, data);
+      rmSync13(stage, { recursive: true, force: true });
+    } catch (error) {
+      unsettled.add(o.callsDir);
+      recoverRemovals(o.callsDir, o.log, o.ingest, false);
+      o.log(`could not roll back deletion of ${id}: ${String(error)}`);
     }
   };
   try {
-    for (const name of names) {
-      const from = join17(o.callsDir, name);
-      const to = join17(o.callsDir, `.deleted-${name}-${now}`);
-      if (existsSync13(to))
-        throw new Error(`deletion directory already exists: ${to}`);
-      renameSync8(from, to);
-      moved2.push({ from, to });
+    preparing = mkdtempSync2(join21(o.callsDir, PREPARING));
+    committing = join21(o.callsDir, COMMITTING + basename8(preparing).slice(PREPARING.length));
+    writeJsonAtomic2(join21(preparing, DELETION_JOURNAL), data);
+    if (entry(committing))
+      throw new Error("Deletion commit path already exists");
+    for (const { name, identity } of data.members) {
+      const dir = join21(o.callsDir, name);
+      if (!directoryExists(dir) || recordingIdentity(dir) !== identity) {
+        cancel();
+        return changedMembership;
+      }
+      renameSync9(dir, join21(preparing, name));
     }
+    renameSync9(preparing, committing);
+    decided = true;
   } catch (error) {
-    restore();
+    cancel();
     o.log(`could not move ${id} for deletion: ${String(error)}`);
     return { ok: false, status: 500, error: "could not remove the call directory" };
   }
   try {
-    if (dbId !== null)
-      store.deleteCalls([dbId, ...duplicates]);
+    if (database !== null)
+      store.deleteCalls(database.identity, database.rows);
   } catch (error) {
-    restore();
-    o.log(`could not delete ${id} (${dbId}) from the database: ${String(error)}`);
+    cancel();
+    o.log(`could not delete ${id} from the database: ${String(error)}`);
     return { ok: false, status: 503, error: "could not delete the call from the database" };
   }
-  for (const name of names) {
-    o.ingest.forget(name);
-    if (ID.test(name))
-      o.ingest.drop(name, now);
+  drop(o.ingest, data);
+  try {
+    complete(o.callsDir, committing, COMMITTING, o.log);
+  } catch (error) {
+    unsettled.add(o.callsDir);
+    trackProblem(o.callsDir, basename8(committing), `could not queue deletion cleanup of ${id}: ${String(error)}`, o.log);
   }
-  for (const { to } of moved2)
-    erase(to, o.log);
-  o.log(`deleted ${id} (db: ${dbId ?? "none"}, copies: ${duplicates.join(", ") || "none"}, directories: ${names.join(", ")})`);
+  o.log(`deleted ${id} (db: ${[...rows.keys()].join(", ") || "none"}, directories: ${names.join(", ")})`);
   return { ok: true, removed: names };
+}
+function scanStages(callsDir, log2, visit) {
+  let names;
+  try {
+    names = new Set(readdirSync9(callsDir));
+  } catch (error) {
+    if (error.code !== "ENOENT")
+      log2(`could not check pending deletions in ${callsDir}: ${String(error)}`);
+    return null;
+  }
+  for (const name of problems.get(callsDir)?.keys() ?? []) {
+    if (!names.has(name))
+      trackProblem(callsDir, name, null, log2);
+  }
+  for (const name of [...names].sort()) {
+    try {
+      visit(name, join21(callsDir, name));
+    } catch (error) {
+      trackProblem(callsDir, name, `could not recover deletion ${name}: ${String(error)}`, log2);
+    }
+  }
+  return names;
+}
+function recoverRemovals(callsDir, log2, ingest, rememberCommitted = true) {
+  const stages = rollbackNames.get(callsDir) ?? new Map;
+  const seen = scanStages(callsDir, log2, (name, stage) => {
+    const preparing = name.startsWith(PREPARING);
+    const committing = name.startsWith(COMMITTING);
+    if (preparing || committing && rollbackRequested(stage)) {
+      if (!directoryExists(stage))
+        return;
+      const stageNames = stages.get(name) ?? new Set;
+      stages.set(name, stageNames);
+      let data;
+      try {
+        data = journal(stage);
+      } catch (error) {
+        const entries = readdirSync9(stage);
+        for (const name2 of entries.filter(isName))
+          stageNames.add(name2);
+        if (entries.length > 0)
+          throw error;
+      }
+      if (data) {
+        for (const name2 of "members" in data ? data.members.map((member) => member.name) : data.names)
+          stageNames.add(name2);
+        restore(callsDir, stage, data);
+      }
+      stages.delete(name);
+      complete(callsDir, stage, preparing ? PREPARING : COMMITTING, log2);
+      trackProblem(callsDir, name, null, log2);
+    } else if (committing) {
+      const data = journal(stage);
+      if (!("version" in data))
+        throw new Error("Unbound legacy deletion journal; staged recordings were kept");
+      stagedMembers(stage, data, true);
+      if (rememberCommitted)
+        drop(ingest, data);
+      if (data.database === null) {
+        complete(callsDir, stage, COMMITTING, log2);
+        trackProblem(callsDir, name, null, log2);
+      }
+    }
+  });
+  if (seen) {
+    for (const name of stages.keys())
+      if (!seen.has(name))
+        stages.delete(name);
+  }
+  if (stages.size > 0)
+    rollbackNames.set(callsDir, stages);
+  else
+    rollbackNames.delete(callsDir);
+  ingest.reserveRemovalNames?.(new Set([...stages.values()].flatMap((names) => [...names])));
+}
+function finishPendingRemovals(callsDir, log2, store) {
+  const reserved = new Set;
+  scanStages(callsDir, log2, (name, stage) => {
+    if (!name.startsWith(COMMITTING) || rollbackRequested(stage))
+      return;
+    const data = journal(stage);
+    if (!("version" in data))
+      throw new Error("Unbound legacy deletion journal; staged recordings were kept");
+    try {
+      stagedMembers(stage, data, true);
+      if (data.database !== null)
+        store.deleteCalls(data.database.identity, data.database.rows);
+      complete(callsDir, stage, COMMITTING, log2);
+    } catch (error) {
+      try {
+        if (data.database !== null && store.archive() === data.database.identity) {
+          for (const row of data.database.rows) {
+            const current = store.row(row.id);
+            if (current === null || current.token === row.token)
+              reserved.add(row.id);
+          }
+        }
+      } catch {}
+      throw error;
+    }
+    trackProblem(callsDir, name, null, log2);
+  });
+  return reserved;
+}
+function pendingRemovalProblems(callsDir, store) {
+  let names;
+  try {
+    names = readdirSync9(callsDir).filter((name) => name.startsWith(PREPARING) || name.startsWith(COMMITTING)).sort();
+  } catch {
+    return [];
+  }
+  return names.map((name) => {
+    try {
+      const stage = join21(callsDir, name);
+      const data = journal(stage);
+      const committed = name.startsWith(COMMITTING) && !rollbackRequested(stage);
+      if (committed && !("version" in data))
+        throw new Error("Unbound legacy deletion journal; staged recordings were kept");
+      stagedMembers(stage, data, committed);
+      if (committed && "version" in data && data.database !== null)
+        store?.verifyRows(data.database.identity, data.database.rows);
+      return `pending recovery of ${name}`;
+    } catch (error) {
+      return `could not recover deletion ${name}: ${String(error)}`;
+    }
+  });
 }
 async function removeLeftovers(callsDir, log2) {
   try {
-    if (!existsSync13(callsDir))
-      return;
-    await Promise.all(readdirSync8(callsDir).filter((name) => name.startsWith(".deleted-")).map((name) => erase(join17(callsDir, name), log2)));
+    const entries = readdirSync9(callsDir, { withFileTypes: true });
+    await Promise.all(entries.filter((entry2) => entry2.isDirectory() && entry2.name.startsWith(DELETED)).map((entry2) => erase(join21(callsDir, entry2.name), log2)));
   } catch (error) {
-    log2(`could not clean deleted calls in ${callsDir}: ${String(error)}`);
+    if (error.code !== "ENOENT")
+      log2(`could not clean deleted calls in ${callsDir}: ${String(error)}`);
   }
 }
+var PREPARING = ".deleting-", COMMITTING = ".delete-commit-", DELETED = ".deleted-", ROLLBACK = "rollback.json", unsettled, problems, rollbackNames, takeRemovalRecoveryHint = (callsDir) => unsettled.delete(callsDir), deletionProblems = (callsDir) => [...problems.get(callsDir)?.values() ?? []], isName = (name) => typeof name === "string" && CALL_ID.test(name), isToken = (token) => typeof token === "string" && /^[a-f0-9]{32}$/u.test(token), isNullableString = (value) => value === null || typeof value === "string";
 var init_remove = __esm(() => {
   init_shared();
+  init_repository();
   init_calls();
   init_files();
   init_finish();
   init_ingest();
+  init_meeting_action();
+  init_meeting_groups();
   init_parts();
+  init_recording_id();
+  init_transcript_file();
+  init_wire_contract();
+  unsettled = new Set;
+  problems = new Map;
+  rollbackNames = new Map;
 });
 
 // src/recorder/service.ts
@@ -38939,6 +42065,8 @@ function startRecorder(o) {
   const timing = { sweepMs: SWEEP_MS, endedGraceMs: 30000, backlogQuietMs: 30000, bindRetryMs: BIND_RETRY_MS, ...o.timing };
   const disk = new Disk({ path: o.callsDir, ...diskThresholds(o.env), log: log2 });
   const ingest = new Ingest({ callsDir: o.callsDir, disk, log: log2, onRetitled: o.onRetitled });
+  recoverRemovals(o.callsDir, log2, ingest);
+  recoverTitles(o.callsDir, log2);
   ingest.recover();
   removeLeftovers(o.callsDir, log2);
   const compressor = new Compressor({ log: log2, free: () => disk.status()?.free ?? null });
@@ -38950,6 +42078,7 @@ function startRecorder(o) {
     disk,
     log: log2,
     compress: (dir) => compressor.request(dir),
+    onFinished: (dir) => o.onFinished?.(dir, runtime()),
     onRecorded: o.onRecorded,
     onAccountError: o.onAccountError,
     endedGraceMs: timing.endedGraceMs,
@@ -38973,6 +42102,13 @@ function startRecorder(o) {
     }
   };
   const recording = (now = Date.now()) => ingest.recording(now, RECORDING_WINDOW_MS, OPEN_CALL_CAP_MS);
+  const runtime = () => ({
+    current: finisher.current,
+    queued: finisher.queue,
+    selfName: o.config().selfName,
+    mergeGapMinutes: o.config().mergeGapMinutes,
+    groupNotesOffReason: o.groupNotesOffReason?.()
+  });
   const fetch2 = createApp({
     secret: o.secret,
     callsDir: o.callsDir,
@@ -38984,20 +42120,26 @@ function startRecorder(o) {
     disk,
     finishing: () => ({ current: finisher.current, queued: finisher.queue }),
     log: log2,
-    statusExtras: o.statusExtras,
+    statusExtras: () => {
+      const problems2 = deletionProblems(o.callsDir);
+      return { ...o.statusExtras?.(), ...problems2.length && { deletionProblems: problems2 } };
+    },
     extensions: o.extensions,
     tracker,
     notes: o.notes,
     hidden: o.hidden,
     recording: () => recording(),
-    remove: (id, startedAt) => removeCall({
+    runtime,
+    onGroupChanged: o.onGroupChanged,
+    checkGroupNotesOff: o.checkGroupNotesOff,
+    remove: (id, startedAt, parts, guard) => removeCall({
       callsDir: o.callsDir,
-      runtime: () => ({ current: finisher.current, queued: finisher.queue, selfName: o.config().selfName }),
+      runtime,
       recording: () => recording(),
       ingest,
       store: () => o.callStore?.() ?? null,
       log: log2
-    }, id, startedAt)
+    }, id, startedAt, parts, guard)
   });
   const bind = () => {
     bindTimer = null;
@@ -39023,6 +42165,7 @@ function startRecorder(o) {
   disk.sample();
   const sweep = setInterval(() => {
     disk.sample();
+    recoverRemovals(o.callsDir, log2, ingest, false);
     finisher.sweep();
     tracker.flush(false);
     try {
@@ -39053,6 +42196,7 @@ function startRecorder(o) {
     ingest,
     tracker,
     buildAnswer,
+    runtime,
     activity: (now = Date.now()) => ({ recording: recording(now), finishing: finisher.status() }),
     stop() {
       stopped = true;
@@ -39078,998 +42222,54 @@ var init_service = __esm(() => {
   init_job();
   init_remove();
   init_retention();
+  init_transcript_file();
   RECORDING_WINDOW_MS = 2 * 60000;
   OPEN_CALL_CAP_MS = 3 * 3600000;
   BIND_RETRY_MS = [1000, 2000, 5000, 1e4, 30000, 60000];
 });
 
-// src/core/vectors.ts
-function normalize3(v) {
-  let s = 0;
-  for (let i = 0;i < v.length; i++)
-    s += v[i] * v[i];
-  const inv = s > 0 ? 1 / Math.sqrt(s) : 0;
-  const out = new Float32Array(v.length);
-  for (let i = 0;i < v.length; i++)
-    out[i] = v[i] * inv;
-  return out;
-}
-function dot(a, b) {
-  let s = 0;
-  const n = Math.min(a.length, b.length);
-  for (let i = 0;i < n; i++)
-    s += a[i] * b[i];
-  return s;
-}
-function toBlob(v) {
-  return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
-}
-function fromBlob(b, dim) {
-  const copy = Uint8Array.from(b);
-  return new Float32Array(copy.buffer, 0, dim);
-}
-function splitSentence(s, maxChars) {
-  const base = { idx: s.idx, speaker_id: s.speaker_id, speaker_name: s.speaker_name, start_time: s.start_time, end_time: s.end_time, sentiment: s.sentiment, kind: s.kind };
-  if (s.text.length <= maxChars)
-    return [{ ...base, text: s.text }];
-  const parts = s.text.split(/(?<=[.!?])\s+/);
-  const pieces = [];
-  let buf = "";
-  for (const p of parts) {
-    if (buf && buf.length + 1 + p.length > maxChars) {
-      pieces.push({ ...base, text: buf });
-      buf = p;
-    } else
-      buf = buf ? buf + " " + p : p;
-  }
-  if (buf)
-    pieces.push({ ...base, text: buf });
-  return pieces;
-}
-function buildChunks(sentences, opts = {}) {
-  const maxChars = opts.maxChars ?? 500;
-  const overlap2 = opts.overlapChars ?? 100;
-  const pieces = [];
-  for (const s of sentences)
-    pieces.push(...splitSentence(s, maxChars));
-  const out = [];
-  let i = 0;
-  while (i < pieces.length) {
-    let j = i, len = 0;
-    while (j < pieces.length) {
-      const add = pieces[j].text.length + 1;
-      if (len > 0 && len + add > maxChars)
-        break;
-      len += add;
-      j++;
-    }
-    const win = pieces.slice(i, j);
-    const turns = groupIntoTurns(win);
-    out.push({
-      idx_from: win[0].idx,
-      idx_to: win[win.length - 1].idx,
-      start_time: win[0].start_time,
-      end_time: win[win.length - 1].end_time,
-      text: turns.map((t) => turnLine(t.speaker_name, t.kind, t.text)).join(`
-`)
-    });
-    if (j >= pieces.length)
-      break;
-    let back = 0, k2 = j;
-    while (k2 > i + 1 && back < overlap2) {
-      back += pieces[k2 - 1].text.length;
-      k2--;
-    }
-    i = Math.max(k2, i + 1);
-  }
-  return out;
-}
-function buildSummaryBullets(overview, shortSummary) {
-  const out = [];
-  for (const line of (overview ?? "").split(`
-`)) {
-    const m = line.match(/^\s*[-*\u2022]\s+(.*)$/);
-    if (!m)
-      continue;
-    const text = m[1].replace(/\*\*/g, "").replace(/:\s*/, ": ").trim();
-    if (text)
-      out.push(text);
-  }
-  const short = (shortSummary ?? "").trim();
-  if (short)
-    out.push(short);
-  return out;
-}
-function writeEmbedMeta(db, model, dim, provider = null) {
-  db.prepare("INSERT INTO embed_meta(id, model, dim, provider) VALUES (1,$m,$d,$p) ON CONFLICT(id) DO UPDATE SET model=$m, dim=$d, provider=$p").run({ $m: model, $d: dim, $p: provider });
-}
-function readEmbedMeta(db) {
-  return db.query("SELECT model, dim, provider FROM embed_meta WHERE id=1").get() ?? null;
-}
-function metaMatchesEmbedder(meta, embedder) {
-  if (!meta)
-    return false;
-  if (meta.model !== embedder.model || meta.dim !== embedder.dim)
-    return false;
-  return meta.provider === null || embedder.provider === undefined || meta.provider === embedder.provider;
-}
-function readVecVersion(db) {
-  const r = db.query("SELECT vec_version FROM embed_meta WHERE id=1").get();
-  return r?.vec_version ?? 0;
-}
-function bumpVecVersion(db) {
-  db.exec("INSERT INTO embed_meta(id, vec_version) VALUES (1,1) ON CONFLICT(id) DO UPDATE SET vec_version = vec_version + 1");
-}
-function saveSummaryVector(db, callId2, vec) {
-  db.prepare("INSERT INTO summary_vectors(call_id, embedding) VALUES ($c,$e) ON CONFLICT(call_id) DO UPDATE SET embedding=$e").run({ $c: callId2, $e: toBlob(vec) });
-  bumpVecVersion(db);
-}
-function saveHeadlineVector(db, callId2, vec) {
-  db.prepare("INSERT INTO headline_vectors(call_id, embedding) VALUES ($c,$e) ON CONFLICT(call_id) DO UPDATE SET embedding=$e").run({ $c: callId2, $e: toBlob(vec) });
-  bumpVecVersion(db);
-}
-function deleteHeadlineVector(db, callId2) {
-  db.prepare("DELETE FROM headline_vectors WHERE call_id = ?").run(callId2);
-  bumpVecVersion(db);
-}
-function saveSummaryBullets(db, callId2, vecs) {
-  db.prepare("DELETE FROM summary_bullets WHERE call_id = ?").run(callId2);
-  const ins = db.prepare("INSERT INTO summary_bullets(call_id, ord, embedding) VALUES ($c,$o,$e)");
-  vecs.forEach((v, ord) => ins.run({ $c: callId2, $o: ord, $e: toBlob(v) }));
-  bumpVecVersion(db);
-}
-function deleteSummaryBullets(db, callId2) {
-  db.prepare("DELETE FROM summary_bullets WHERE call_id = ?").run(callId2);
-  bumpVecVersion(db);
-}
-function contentHash(transcript, summary, title = "") {
-  return String(Bun.hash([INDEX_SCHEME, title, transcript, summary].join(" ")));
-}
-function deleteSummaryVector(db, callId2) {
-  db.prepare("DELETE FROM summary_vectors WHERE call_id = ?").run(callId2);
-  bumpVecVersion(db);
-}
-function saveChunkVectors(db, callId2, specs, vecs) {
-  db.prepare("DELETE FROM chunks WHERE call_id = ?").run(callId2);
-  const ins = db.prepare("INSERT INTO chunks(call_id, idx_from, idx_to, start_time, end_time, embedding) VALUES ($c,$f,$t,$s,$e,$v)");
-  for (let i = 0;i < specs.length; i++) {
-    const s = specs[i];
-    ins.run({ $c: callId2, $f: s.idx_from, $t: s.idx_to, $s: s.start_time, $e: s.end_time, $v: toBlob(vecs[i]) });
-  }
-  bumpVecVersion(db);
-}
-function loadMatrix(db, dim) {
-  const cached = matrixCache.get(db);
-  const version = readVecVersion(db);
-  if (cached && cached.version === version)
-    return cached;
-  const decode = (rows) => rows.map((r) => ({ call_id: r.call_id, vec: FLOATS(r.embedding, dim) })).filter((r) => r.vec != null);
-  const summaries = [
-    ...decode(db.query("SELECT call_id, embedding FROM summary_vectors").all()),
-    ...decode(db.query("SELECT call_id, embedding FROM summary_bullets").all())
-  ];
-  const headlines = decode(db.query("SELECT call_id, embedding FROM headline_vectors").all());
-  const chunks = db.query("SELECT call_id, idx_from, idx_to, start_time, end_time, embedding FROM chunks").all().map((r) => ({ call_id: r.call_id, idx_from: r.idx_from, idx_to: r.idx_to, start_time: r.start_time, end_time: r.end_time, vec: FLOATS(r.embedding, dim) })).filter((r) => r.vec != null);
-  const m = { version, summaries, chunks, headlines };
-  matrixCache.set(db, m);
-  return m;
-}
-function searchVectors(db, q, dim, opts = {}) {
-  const chunksPerCall = opts.chunksPerCall ?? 3;
-  const speakerClause = opts.speaker ? "AND EXISTS (SELECT 1 FROM sentences s WHERE s.call_id = c.id AND s.speaker_name = $speaker)" : "";
-  const participantClause = opts.participant ? `AND EXISTS (
-        SELECT 1 FROM participants p WHERE p.call_id = c.id
-          AND (lower(p.name) LIKE '%' || lower($participant) || '%'
-            OR lower(p.email) LIKE '%' || lower($participant) || '%'))` : "";
-  const eligible = new Set(db.query(`SELECT c.id AS id FROM calls c
-     WHERE ($since IS NULL OR c.meeting_date >= $since)
-       AND ($until IS NULL OR date(c.meeting_date) <= date($until)) ${speakerClause} ${participantClause}
-       ${opts.includeHidden ? "" : "AND coalesce(c.hidden, 0) = 0"}`).all({ $since: opts.since ?? null, $until: opts.until ?? null, $speaker: opts.speaker ?? null, $participant: opts.participant ?? null }).map((r) => r.id));
-  const m = loadMatrix(db, dim);
-  const summaryBest = new Map;
-  const headlineBest = new Map;
-  const bump = (map, id, sc) => {
-    const p = map.get(id);
-    if (p == null || sc > p)
-      map.set(id, sc);
+// src/recorder/removal-store.ts
+function deletionStore(db) {
+  const archive = () => {
+    const row2 = db.query("SELECT token FROM archive_identity WHERE id = 1").get();
+    if (!row2?.token)
+      throw new Error("Cannot identify the archive");
+    return row2.token;
   };
-  for (const r of m.summaries)
-    if (eligible.has(r.call_id))
-      bump(summaryBest, r.call_id, dot(q, r.vec));
-  for (const r of m.headlines)
-    if (eligible.has(r.call_id))
-      bump(headlineBest, r.call_id, dot(q, r.vec));
-  const byCall = new Map;
-  const chunkBest = new Map;
-  for (const r of m.chunks) {
-    if (!eligible.has(r.call_id))
-      continue;
-    const score = dot(q, r.vec);
-    bump(chunkBest, r.call_id, score);
-    (byCall.get(r.call_id) ?? byCall.set(r.call_id, []).get(r.call_id)).push({ call_id: r.call_id, idx_from: r.idx_from, idx_to: r.idx_to, start_time: r.start_time, end_time: r.end_time, score });
-  }
-  const chunkHitsByCall = new Map;
-  for (const [id, hits] of byCall) {
-    hits.sort((a, b) => b.score - a.score);
-    chunkHitsByCall.set(id, hits.slice(0, chunksPerCall));
-  }
-  const contentScoreByCall = new Map;
-  const bestScoreByCall = new Map;
-  for (const id of new Set([...summaryBest.keys(), ...chunkBest.keys(), ...headlineBest.keys()])) {
-    const content = Math.max(summaryBest.get(id) ?? -Infinity, chunkBest.get(id) ?? -Infinity);
-    if (content > -Infinity)
-      contentScoreByCall.set(id, content);
-    bestScoreByCall.set(id, Math.max(content, headlineBest.get(id) ?? -Infinity));
-  }
-  const rankBy = (map) => [...map.entries()].sort((a, b) => b[1] - a[1]).map((e) => e[0]);
+  const row = (id) => db.query("SELECT id, deletion_token AS token, source, meeting_date AS started, transcript_hash AS hash FROM calls WHERE id = ?").get(id);
+  const verifyRows = (identity, rows) => {
+    if (archive() !== identity)
+      throw new Error("Deletion journal belongs to a different archive");
+    const ids = [];
+    for (const expected of rows) {
+      const current = row(expected.id);
+      if (current === null)
+        continue;
+      if (current.token !== expected.token || current.source !== expected.source || current.started !== expected.started || current.hash !== expected.hash) {
+        throw new Error(`Archive recording ${current.id} changed since deletion was staged`);
+      }
+      ids.push(current.id);
+    }
+    return ids;
+  };
   return {
-    callRankSummary: rankBy(summaryBest),
-    callRankChunk: rankBy(chunkBest),
-    callRankHeadline: rankBy(headlineBest),
-    chunkHitsByCall,
-    contentScoreByCall,
-    headlineScoreByCall: headlineBest,
-    bestScoreByCall
+    archive,
+    row,
+    verifyRows,
+    duplicatesOf: (id) => duplicatesOf(db, id),
+    deleteCalls: (identity, rows) => db.transaction(() => {
+      const ids = verifyRows(identity, rows);
+      return ids.length ? deleteCalls(db, ids) : [];
+    }).immediate()
   };
 }
-function evictQueryCache(db, cap = QUERY_CACHE_CAP) {
-  const n = db.query("SELECT count(*) c FROM query_cache").get().c;
-  if (n > cap)
-    db.prepare("DELETE FROM query_cache WHERE rowid IN (SELECT rowid FROM query_cache ORDER BY rowid LIMIT $k)").run({ $k: n - cap });
-}
-function embedIdentity(embedder) {
-  return `${embedder.provider ?? ""}|${embedder.model}|${embedder.dim}`;
-}
-async function getQueryEmbedding(db, embedder, query, opts = {}) {
-  const key2 = embedIdentity(embedder);
-  const cached = db.query("SELECT embedding FROM query_cache WHERE query=$q AND model=$m").get({ $q: query, $m: key2 });
-  if (cached && cached.embedding.byteLength === embedder.dim * 4)
-    return fromBlob(cached.embedding, embedder.dim);
-  const [vec] = await embedder.embed([query], "query", opts);
-  db.prepare("INSERT OR REPLACE INTO query_cache(query, model, embedding) VALUES ($q,$m,$e)").run({ $q: query, $m: key2, $e: toBlob(vec) });
-  evictQueryCache(db);
-  return vec;
-}
-var INDEX_SCHEME = "v2-chunks+bullets+headline", FLOATS = (b, dim) => b.byteLength === dim * 4 ? fromBlob(b, dim) : null, matrixCache, QUERY_CACHE_CAP = 2000;
-var init_vectors = __esm(() => {
+var init_removal_store = __esm(() => {
   init_queries();
-  matrixCache = new WeakMap;
-});
-
-// src/core/queries.ts
-function visibleClause(includeHidden = false, alias = "c") {
-  return includeHidden ? "" : `AND coalesce(${alias}.hidden, 0) = 0`;
-}
-function toFtsQuery(input) {
-  return input.split(/[^\p{L}\p{N}]+/u).filter((t) => t.length > 0).map((t) => `"${t.replace(/"/g, '""')}"*`).join(" ");
-}
-function toTrigramQuery(input) {
-  return input.split(/[^\p{L}\p{N}]+/u).filter((t) => t.length >= 3).map((t) => `"${t.replace(/"/g, '""')}"`).join(" ");
-}
-function rrfMerge(lists, k2 = 60) {
-  const score = new Map;
-  for (const list of lists) {
-    list.forEach((id, i) => score.set(id, (score.get(id) ?? 0) + 1 / (k2 + i + 1)));
-  }
-  return score;
-}
-function pickPassageCenters(idxs, ctx, k2) {
-  const picked = [];
-  for (const i of idxs) {
-    if (picked.length >= k2)
-      break;
-    if (picked.some((p) => Math.abs(p - i) <= 2 * ctx))
-      continue;
-    picked.push(i);
-  }
-  return picked;
-}
-function buildPassagesForCall(db, callId2, specs, ctx, k2) {
-  const ranges = specs.map((s) => ("center" in s) ? { from: s.center - ctx, to: s.center + ctx } : { from: s.idxFrom, to: s.idxTo });
-  if (!ranges.length)
-    return [];
-  const lo = Math.min(...ranges.map((r) => r.from)), hi = Math.max(...ranges.map((r) => r.to));
-  const rows = db.query(`SELECT idx, speaker_id, speaker_name, text, start_time, end_time, sentiment, kind FROM sentences
-     WHERE call_id=$id AND idx>=$lo AND idx<=$hi ORDER BY idx`).all({ $id: callId2, $lo: lo, $hi: hi });
-  const out = [];
-  const used = [];
-  for (const r of ranges) {
-    if (used.some(([f, t]) => !(r.to < f || r.from > t)))
-      continue;
-    const win = rows.filter((s) => s.idx >= r.from && s.idx <= r.to);
-    if (!win.length)
-      continue;
-    used.push([win[0].idx, win[win.length - 1].idx]);
-    const turns = groupIntoTurns(win);
-    out.push({
-      source: "transcript",
-      idx_from: win[0].idx,
-      idx_to: win[win.length - 1].idx,
-      start_time: win[0].start_time,
-      end_time: win[win.length - 1].end_time,
-      speakers: [...new Set(win.map((s) => s.speaker_name).filter((x) => x != null))],
-      text: turns.map((t) => turnLine(t.speaker_name, t.kind, t.text)).join(`
-`)
-    });
-    if (out.length >= k2)
-      break;
-  }
-  return out;
-}
-async function searchCalls(db, opts, deps = {}) {
-  if (isPlaceholderSpeaker(opts.speaker))
-    return { hits: [], degraded: false, note: PLACEHOLDER_FILTER_NOTE, truncated: false };
-  const mode = opts.mode ?? "auto";
-  const limit = opts.limit ?? 20;
-  const ctx = opts.context ?? 2;
-  const K = 3;
-  const lists = [];
-  const meta = new Map;
-  const idxByCall = new Map;
-  const summaryByCall = new Map;
-  const matchedKind = new Map;
-  const mark = (id, kind) => (matchedKind.get(id) ?? matchedKind.set(id, new Set).get(id)).add(kind);
-  let lexicalRan = false;
-  const runLexical = () => {
-    lexicalRan = true;
-    const ftsMatch = toFtsQuery(opts.query);
-    const triMatch = toTrigramQuery(opts.query);
-    const sentenceQuery = (table, match) => db.query(`SELECT s.id AS sid, s.call_id AS call_id, c.title AS title, c.meeting_date AS meeting_date,
-                  c.summarized_at AS summarized_at, s.idx AS idx
-           FROM ${table} JOIN sentences s ON s.id = ${table}.rowid JOIN calls c ON c.id = s.call_id
-           WHERE ${table} MATCH $q
-             AND ($speaker IS NULL OR s.speaker_name = $speaker)
-             AND ($participant IS NULL OR EXISTS (
-               SELECT 1 FROM participants p WHERE p.call_id = c.id
-                 AND (lower(p.name) LIKE '%' || lower($participant) || '%'
-                   OR lower(p.email) LIKE '%' || lower($participant) || '%')
-             ))
-             AND ($since IS NULL OR c.meeting_date >= $since)
-             AND ($until IS NULL OR date(c.meeting_date) <= date($until))
-             ${visibleClause(opts.includeHidden)}
-           ORDER BY bm25(${table})`).all({ $q: match, $speaker: opts.speaker ?? null, $participant: opts.participant ?? null, $since: opts.since ?? null, $until: opts.until ?? null });
-    const ftsRows = ftsMatch ? sentenceQuery("sentences_fts", ftsMatch) : [];
-    const triRows = triMatch ? sentenceQuery("sentences_trigram", triMatch) : [];
-    const summaryRows = !opts.speaker && (ftsMatch || triMatch) ? db.query(`SELECT cf.call_id AS call_id, c.title AS title, c.meeting_date AS meeting_date, c.summarized_at AS summarized_at,
-                    snippet(calls_fts, 1, '[', ']', '\u2026', 16) AS snippet
-             FROM calls_fts cf JOIN calls c ON c.id = cf.call_id
-             WHERE calls_fts MATCH $q
-               AND ($participant IS NULL OR EXISTS (
-                 SELECT 1 FROM participants p WHERE p.call_id = c.id
-                   AND (lower(p.name) LIKE '%' || lower($participant) || '%'
-                     OR lower(p.email) LIKE '%' || lower($participant) || '%')
-               ))
-               AND ($since IS NULL OR c.meeting_date >= $since)
-               AND ($until IS NULL OR date(c.meeting_date) <= date($until))
-               ${visibleClause(opts.includeHidden)}
-             ORDER BY bm25(calls_fts)`).all({ $q: ftsMatch || triMatch, $participant: opts.participant ?? null, $since: opts.since ?? null, $until: opts.until ?? null }) : [];
-    for (const r of [...ftsRows, ...triRows, ...summaryRows])
-      if (!meta.has(r.call_id))
-        meta.set(r.call_id, { title: r.title, meeting_date: r.meeting_date, summarized_at: r.summarized_at });
-    const seenSid = new Set;
-    for (const r of [...ftsRows, ...triRows]) {
-      if (seenSid.has(r.sid))
-        continue;
-      seenSid.add(r.sid);
-      (idxByCall.get(r.call_id) ?? idxByCall.set(r.call_id, []).get(r.call_id)).push(r.idx);
-    }
-    for (const r of summaryRows)
-      if (!summaryByCall.has(r.call_id))
-        summaryByCall.set(r.call_id, r.snippet);
-    const rankedCalls = (rows) => {
-      const seen = new Set;
-      const out = [];
-      for (const r of rows) {
-        if (seen.has(r.call_id))
-          continue;
-        seen.add(r.call_id);
-        out.push(r.call_id);
-      }
-      return out;
-    };
-    for (const l of [rankedCalls(ftsRows), rankedCalls(triRows), rankedCalls(summaryRows)]) {
-      if (l.length) {
-        lists.push(l);
-        l.forEach((id) => mark(id, "lexical"));
-      }
-    }
-  };
-  if (mode !== "semantic")
-    runLexical();
-  let degraded = false;
-  let note;
-  const vecChunksByCall = new Map;
-  let semanticScore = new Map;
-  let headlineScores = new Map;
-  if (mode !== "lexical") {
-    const embedder = deps.embedder ?? null;
-    const m = readEmbedMeta(db);
-    const ready = embedder && metaMatchesEmbedder(m, embedder);
-    if (!ready && deps.semanticOff === true && !embedder) {
-      if (!lexicalRan)
-        runLexical();
-      note = SEMANTIC_OFF_NOTE;
-    } else if (!ready) {
-      if (mode === "semantic") {
-        if (!lexicalRan)
-          runLexical();
-        degraded = true;
-        note = embedder ? "semantic index unavailable (model/provider mismatch or not built); returned lexical results" : "no embedder configured; returned lexical results";
-      } else if (deps.embedder === null) {
-        degraded = true;
-      }
-    } else {
-      try {
-        const usable = toFtsQuery(opts.query) || toTrigramQuery(opts.query);
-        if (!usable.trim()) {} else {
-          const floor = opts.minScore ?? SEMANTIC_MIN_SCORE;
-          const q = await getQueryEmbedding(db, embedder, opts.query, { attempts: 1, timeoutMs: QUERY_EMBED_TIMEOUT_MS });
-          const vr = searchVectors(db, q, embedder.dim, { since: opts.since, until: opts.until, speaker: opts.speaker, participant: opts.participant, includeHidden: opts.includeHidden });
-          const contentKeep = (id) => (vr.contentScoreByCall.get(id) ?? -1) >= floor;
-          const headlineKeep = (id) => (vr.headlineScoreByCall.get(id) ?? -1) >= HEADLINE_MIN_SCORE;
-          for (const list of [vr.callRankSummary.filter(contentKeep), vr.callRankChunk.filter(contentKeep)]) {
-            if (list.length) {
-              lists.push(list);
-              list.forEach((id) => mark(id, "semantic"));
-            }
-          }
-          const hl = vr.callRankHeadline.filter(headlineKeep);
-          if (hl.length) {
-            lists.push(hl);
-            hl.forEach((id) => mark(id, "semantic"));
-          }
-          for (const [callId2, hits2] of vr.chunkHitsByCall)
-            if (contentKeep(callId2))
-              vecChunksByCall.set(callId2, hits2);
-          for (const id of new Set([...vr.callRankSummary, ...vr.callRankChunk, ...vr.callRankHeadline])) {
-            if ((contentKeep(id) || headlineKeep(id)) && !meta.has(id)) {
-              const c = db.query("SELECT title, meeting_date, summarized_at FROM calls WHERE id=?").get(id);
-              if (c)
-                meta.set(id, { title: c.title, meeting_date: c.meeting_date, summarized_at: c.summarized_at });
-            }
-          }
-          semanticScore = vr.bestScoreByCall;
-          headlineScores = vr.headlineScoreByCall;
-        }
-      } catch {
-        if (!lexicalRan)
-          runLexical();
-        degraded = true;
-        note = "semantic search failed; returned lexical results";
-      }
-    }
-  }
-  const offset = opts.offset ?? 0;
-  const fused = rrfMerge(lists);
-  for (const [id, hs] of headlineScores)
-    if (hs >= HEADLINE_MIN_SCORE && fused.has(id))
-      fused.set(id, fused.get(id) + HEADLINE_BOOST * hs);
-  const ranked = [...fused.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
-  const ordered = ranked.slice(offset, offset + limit);
-  const truncated2 = ranked.length > offset + limit;
-  const hits = ordered.map(([callId2, score], i) => {
-    const mt = meta.get(callId2) ?? { title: null, meeting_date: null, summarized_at: null };
-    const specs = [
-      ...pickPassageCenters(idxByCall.get(callId2) ?? [], ctx, K).map((c) => ({ center: c })),
-      ...(vecChunksByCall.get(callId2) ?? []).map((h) => ({ idxFrom: h.idx_from, idxTo: h.idx_to }))
-    ];
-    const passages = buildPassagesForCall(db, callId2, specs, ctx, K);
-    const sum = summaryByCall.get(callId2);
-    if (sum)
-      passages.push({ source: "summary", start_time: null, end_time: null, idx_from: -1, idx_to: -1, speakers: [], text: sum });
-    return {
-      call_id: callId2,
-      title: mt.title,
-      meeting_date: mt.meeting_date,
-      has_summary: mt.summarized_at != null,
-      score,
-      rank: i + 1,
-      semantic_score: matchedKind.get(callId2)?.has("semantic") ? semanticScore.get(callId2) ?? null : null,
-      matched: [...matchedKind.get(callId2) ?? []],
-      passages
-    };
-  });
-  return { hits, degraded, note, truncated: truncated2 };
-}
-function getCall(db, callId2) {
-  return db.query("SELECT * FROM calls WHERE id = ?").get(callId2) ?? null;
-}
-function getSentenceCount(db, callId2) {
-  return db.query("SELECT count(*) n FROM sentences WHERE call_id = ?").get(callId2).n;
-}
-function listCallSummaries(db, opts = {}) {
-  if (isPlaceholderSpeaker(opts.speaker))
-    return [];
-  const rows = db.query(`SELECT c.id AS id, c.title AS title, c.meeting_date AS meeting_date, c.summarized_at AS summarized_at,
-              coalesce(c.hidden, 0) AS hidden,
-              (SELECT count(*) FROM sentences s WHERE s.call_id = c.id) AS sentence_count
-       FROM calls c
-       WHERE ($since IS NULL OR c.meeting_date >= $since)
-         AND ($until IS NULL OR date(c.meeting_date) <= date($until))
-         AND ($speaker IS NULL OR EXISTS (SELECT 1 FROM sentences s WHERE s.call_id = c.id AND s.speaker_name = $speaker))
-         AND ($participant IS NULL OR EXISTS (
-           SELECT 1 FROM participants p WHERE p.call_id = c.id
-             AND (lower(p.name) LIKE '%' || lower($participant) || '%' OR lower(p.email) LIKE '%' || lower($participant) || '%')
-         ))
-         AND ($title IS NULL OR lower(c.title) LIKE '%' || lower($title) || '%')
-         AND ($topic IS NULL OR (c.summary_json IS NOT NULL AND EXISTS (
-           SELECT 1 FROM json_each(c.summary_json, '$.keywords') je
-           WHERE lower(je.value) LIKE '%' || lower($topic) || '%')))
-         ${visibleClause(opts.includeHidden)}
-       ORDER BY c.meeting_date DESC
-       LIMIT $limit OFFSET $offset`).all({
-    $since: opts.since ?? null,
-    $until: opts.until ?? null,
-    $speaker: opts.speaker ?? null,
-    $participant: opts.participant ?? null,
-    $title: opts.title ?? null,
-    $topic: opts.topic ?? null,
-    $limit: opts.limit ?? 50,
-    $offset: opts.offset ?? 0
-  });
-  return rows.map((r) => ({
-    id: r.id,
-    title: r.title,
-    meeting_date: r.meeting_date,
-    has_summary: r.summarized_at != null,
-    has_transcript: r.sentence_count > 0,
-    sentence_count: r.sentence_count,
-    ...opts.includeHidden ? { hidden: r.hidden !== 0 } : {}
-  }));
-}
-function listTopics(db, opts = {}) {
-  const rows = db.query(`SELECT summary_json FROM calls c
-       WHERE summarized_at IS NOT NULL AND summary_json IS NOT NULL
-         AND ($since IS NULL OR date(meeting_date) >= date($since))
-         AND ($until IS NULL OR date(meeting_date) <= date($until))
-         ${visibleClause()}`).all({ $since: opts.since ?? null, $until: opts.until ?? null });
-  const counts = new Map;
-  for (const r of rows) {
-    let kws;
-    try {
-      kws = JSON.parse(r.summary_json).keywords;
-    } catch {
-      continue;
-    }
-    if (!Array.isArray(kws))
-      continue;
-    for (const k2 of new Set(kws))
-      if (typeof k2 === "string" && k2)
-        counts.set(k2, (counts.get(k2) ?? 0) + 1);
-  }
-  const out = [...counts].map(([topic, call_count]) => ({ topic, call_count }));
-  out.sort((a, b) => b.call_count - a.call_count || a.topic.localeCompare(b.topic));
-  return opts.limit ? out.slice(0, opts.limit) : out;
-}
-function summaryStateOf(row, hasTranscript, mode = {}) {
-  const current = row.transcript_hash === null || row.summary_hash === row.transcript_hash;
-  if (row.summarized_at !== null && current)
-    return "ready";
-  if (!hasTranscript)
-    return row.summarized_at !== null ? "ready" : "no_transcript";
-  if (mode.notesOff === true)
-    return "off";
-  if ((row.summary_attempts ?? 0) >= MAX_SUMMARY_ATTEMPTS)
-    return "failed";
-  return row.summarized_at !== null ? "updating" : "pending";
-}
-function parseJson(text) {
-  if (!text)
-    return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-}
-function toCallDetail(row, sentenceCount = 0, mode = {}) {
-  const parsed = parseJson(row.summary_json) ?? {};
-  const arr = (v) => Array.isArray(v) ? v : [];
-  const gaps = parseJson(row.gaps);
-  const stale = row.summarized_at !== null && row.transcript_hash != null && row.summary_hash !== row.transcript_hash;
-  return {
-    id: row.id,
-    title: row.title,
-    meeting_date: row.meeting_date,
-    duration: row.duration,
-    source: row.source ?? null,
-    language: row.language ?? null,
-    meeting_code: row.meeting_code ?? null,
-    meeting_link: row.meeting_link,
-    host_email: row.host_email,
-    organizer_email: row.organizer_email,
-    calendar_type: row.calendar_type,
-    transcript_url: row.transcript_url,
-    hidden: (row.hidden ?? 0) !== 0,
-    hidden_reason: row.hidden_reason ?? null,
-    duplicate_of: row.duplicate_of ?? null,
-    overview: row.overview,
-    short_summary: row.short_summary,
-    action_items: arr(parsed.action_items).map((it) => isPlaceholderOwner(it?.owner) ? { ...it, owner: UNASSIGNED_OWNER } : it),
-    decisions: arr(parsed.decisions),
-    open_questions: arr(parsed.open_questions),
-    keywords: arr(parsed.keywords),
-    summary_model: row.summary_model,
-    summarized_at: row.summarized_at,
-    summary_state: summaryStateOf(row, sentenceCount > 0, mode),
-    summary_stale: stale,
-    summary_error: row.summary_error,
-    summary_error_kind: row.summary_error_kind ?? null,
-    summary_attempts: row.summary_attempts ?? 0,
-    summary_next_at: row.summary_next_at ?? null,
-    gaps: Array.isArray(gaps) ? gaps : null,
-    speaker_names: [],
-    participants: [],
-    sentence_count: sentenceCount,
-    has_transcript: sentenceCount > 0,
-    speaker_stats: []
-  };
-}
-function getParticipants(db, callId2) {
-  return db.query("SELECT name, email FROM participants WHERE call_id = ? ORDER BY name").all(callId2);
-}
-function getCallDetail(db, callId2, mode = {}) {
-  const row = getCall(db, callId2);
-  if (!row)
-    return null;
-  const sentence_count = getSentenceCount(db, callId2);
-  return {
-    ...toCallDetail(row, sentence_count, mode),
-    speaker_names: getSpeakerNames(db, callId2),
-    participants: getParticipants(db, callId2),
-    speaker_stats: getSpeakerStats(db, callId2)
-  };
-}
-function setHidden(db, callId2, hidden, reason = null) {
-  const result = hidden ? db.prepare("UPDATE calls SET hidden = 1, hidden_reason = $r WHERE id = $id").run({ $r: reason ?? "user", $id: callId2 }) : db.prepare("UPDATE calls SET hidden = 0, hidden_reason = NULL, duplicate_of = NULL WHERE id = $id").run({ $id: callId2 });
-  return result.changes > 0;
-}
-function duplicatesOf(db, id) {
-  return db.query("SELECT id FROM calls WHERE duplicate_of = ? ORDER BY id").all(id).map((row) => row.id);
-}
-function deleteCalls(db, ids) {
-  return db.transaction(() => {
-    const vectors = ["chunks", "summary_vectors", "summary_bullets", "headline_vectors"].map((table) => db.prepare(`DELETE FROM ${table} WHERE call_id = ?`));
-    const rows = ["sentences", "speakers", "participants"].map((table) => db.prepare(`DELETE FROM ${table} WHERE call_id = ?`));
-    const call = db.prepare("DELETE FROM calls WHERE id = ?");
-    const removed = [];
-    let changed = false;
-    for (const id of ids) {
-      for (const statement of vectors)
-        if (statement.run(id).changes > 0)
-          changed = true;
-      for (const statement of rows)
-        statement.run(id);
-      if (call.run(id).changes > 0)
-        removed.push(id);
-    }
-    if (changed)
-      db.run("UPDATE embed_meta SET vec_version = vec_version + 1 WHERE id = 1");
-    return removed;
-  }).immediate();
-}
-function getTranscript(db, callId2, opts = {}) {
-  return db.query(`SELECT idx, speaker_id, speaker_name, text, start_time, end_time, sentiment, kind
-       FROM sentences
-       WHERE call_id = $id
-         AND ($from IS NULL OR start_time >= $from)
-         AND ($to IS NULL OR start_time <= $to)
-       ORDER BY idx`).all({ $id: callId2, $from: opts.fromTime ?? null, $to: opts.toTime ?? null });
-}
-function groupIntoTurns(sentences) {
-  const turns = [];
-  for (const s of sentences) {
-    const kind = s.kind ?? null;
-    const last = turns[turns.length - 1];
-    if (last && kind === null && last.kind === null && last.speaker_id === s.speaker_id) {
-      last.text += " " + s.text;
-      last.end_time = s.end_time;
-    } else {
-      turns.push({
-        speaker_id: s.speaker_id,
-        speaker_name: s.speaker_name,
-        text: s.text,
-        start_time: s.start_time,
-        end_time: s.end_time,
-        kind
-      });
-    }
-  }
-  return turns;
-}
-function getStats(db, mode = {}) {
-  const cov = db.query(`SELECT
-       count(*) AS calls,
-       SUM(CASE WHEN c.summarized_at IS NOT NULL THEN 1 ELSE 0 END) AS summarized,
-       SUM(CASE WHEN ${NEEDS_SUMMARY} AND coalesce(c.summary_attempts, 0) < ${MAX_SUMMARY_ATTEMPTS} THEN 1 ELSE 0 END) AS pending,
-       SUM(CASE WHEN ${NEEDS_SUMMARY} AND coalesce(c.summary_attempts, 0) >= ${MAX_SUMMARY_ATTEMPTS} THEN 1 ELSE 0 END) AS failed,
-       min(c.meeting_date) AS lo, max(c.meeting_date) AS hi
-     FROM calls c WHERE coalesce(c.hidden, 0) = 0`).get();
-  const sentences = db.query("SELECT count(*) n FROM sentences s JOIN calls c ON c.id = s.call_id WHERE coalesce(c.hidden, 0) = 0").get().n;
-  const hidden = db.query("SELECT count(*) n FROM calls WHERE coalesce(hidden, 0) != 0").get().n;
-  return {
-    calls: cov.calls,
-    sentences,
-    summarized: cov.summarized ?? 0,
-    pending: mode.notesOff === true ? 0 : cov.pending ?? 0,
-    notes: mode.notesOff === true ? "off" : "on",
-    failed: cov.failed ?? 0,
-    hidden,
-    earliest: cov.lo ?? null,
-    latest: cov.hi ?? null
-  };
-}
-function getPendingCalls(db, opts = {}) {
-  if (opts.callId) {
-    const row = db.query("SELECT id FROM calls WHERE id = ?").get(opts.callId);
-    return row ? [opts.callId] : [];
-  }
-  const condition = opts.force ? "EXISTS (SELECT 1 FROM sentences s WHERE s.call_id = c.id)" : `${NEEDS_SUMMARY}
-       AND coalesce(c.summary_attempts, 0) < ${MAX_SUMMARY_ATTEMPTS}
-       AND (c.summary_next_at IS NULL OR c.summary_next_at <= $now)`;
-  const rows = db.query(`SELECT c.id AS id FROM calls c
-       WHERE ${condition}
-         AND coalesce(c.hidden, 0) = 0
-         AND ($since IS NULL OR coalesce(c.meeting_date, c.synced_at) >= $since)
-       ORDER BY coalesce(c.meeting_date, c.synced_at) DESC
-       LIMIT $limit`).all({ $limit: opts.limit ?? 1000, $now: (opts.now ?? new Date).toISOString(), $since: opts.since ?? null });
-  return rows.map((r) => r.id);
-}
-function countBacklog(db, before, now = new Date) {
-  return db.query(`SELECT count(*) n FROM calls c
-     WHERE ${NEEDS_SUMMARY}
-       AND coalesce(c.summary_attempts, 0) < ${MAX_SUMMARY_ATTEMPTS}
-       AND (c.summary_next_at IS NULL OR c.summary_next_at <= $now)
-       AND coalesce(c.hidden, 0) = 0
-       AND coalesce(c.meeting_date, c.synced_at) < $before`).get({ $before: before, $now: now.toISOString() }).n;
-}
-function renderActionItems(items) {
-  const byOwner = new Map;
-  for (const it of items) {
-    const owner = it.owner || UNASSIGNED_OWNER;
-    const list = byOwner.get(owner) ?? [];
-    list.push(it);
-    byOwner.set(owner, list);
-  }
-  const blocks = [];
-  for (const [owner, list] of byOwner) {
-    const lines = list.map((it) => `- ${it.task}${it.due ? ` (${it.due})` : ""}`);
-    blocks.push(`**${owner}**
-${lines.join(`
-`)}`);
-  }
-  return blocks.join(`
-
-`);
-}
-function saveSummary(db, callId2, s, model, nowIso, opts) {
-  const conditional = opts !== undefined && "transcriptHash" in opts;
-  const result = db.prepare(`UPDATE calls SET overview=$o, short_summary=$s, action_items=$a, summary_json=$j,
-       summary_model=$m, summarized_at=$t, summary_error=NULL, summary_error_kind=NULL, summary_attempts=0,
-       summary_next_at=NULL, summary_usage=$u, summary_hash=${conditional ? "$h" : "transcript_hash"}
-     WHERE id=$id ${conditional ? "AND transcript_hash IS $h" : ""} ${opts?.visibleOnly === true ? "AND coalesce(hidden, 0) = 0" : ""}`).run({
-    $o: s.overview,
-    $s: s.short_summary,
-    $a: renderActionItems(s.action_items),
-    $j: JSON.stringify(s),
-    $m: model,
-    $t: nowIso,
-    $id: callId2,
-    $u: opts?.usage ? JSON.stringify(opts.usage) : null,
-    ...conditional ? { $h: opts.transcriptHash ?? null } : {}
-  });
-  return result.changes > 0;
-}
-function recordSummaryFailure(db, callId2, f) {
-  const guarded = "transcriptHash" in f;
-  const same = guarded ? "AND transcript_hash IS $h" : "";
-  const params = { $id: callId2, ...guarded ? { $h: f.transcriptHash ?? null } : {} };
-  return db.transaction(() => {
-    const row = db.query(`SELECT summary_attempts, summary_next_at FROM calls WHERE id = $id ${same}`).get(params);
-    if (!row)
-      return { attempts: 0, nextAt: null, recorded: false };
-    let attempts = row.summary_attempts ?? 0;
-    let nextAt = row.summary_next_at;
-    if (f.charge) {
-      attempts += 1;
-      nextAt = new Date(f.now.getTime() + SUMMARY_BACKOFF_MS[Math.min(attempts, SUMMARY_BACKOFF_MS.length) - 1]).toISOString();
-    } else if (f.deferMs !== undefined) {
-      nextAt = new Date(f.now.getTime() + f.deferMs).toISOString();
-    }
-    db.prepare(`UPDATE calls SET summary_error=$e, summary_error_kind=$k, summary_attempts=$a, summary_next_at=$n WHERE id=$id ${same}`).run({ ...params, $e: f.message.slice(0, 1000), $k: f.kind, $a: attempts, $n: nextAt });
-    return { attempts, nextAt, recorded: true };
-  }).immediate();
-}
-function resetSummaryAttempts(db, callId2) {
-  return db.prepare("UPDATE calls SET summary_attempts=0, summary_next_at=NULL, summary_error_kind=NULL, summary_error=NULL WHERE id=?").run(callId2).changes > 0;
-}
-function listSpeakers(db, opts = {}) {
-  return db.query(`SELECT s.speaker_name AS name, COUNT(DISTINCT s.call_id) AS call_count
-       FROM sentences s JOIN calls c ON c.id = s.call_id
-       WHERE s.speaker_name IS NOT NULL AND NOT ${placeholderSql("s.speaker_name")} AND s.speaker_name <> $presentation
-         AND ($since IS NULL OR c.meeting_date >= $since)
-         AND ($until IS NULL OR date(c.meeting_date) <= date($until))
-         ${visibleClause()}
-       GROUP BY s.speaker_name
-       ORDER BY call_count DESC, name`).all({ $since: opts.since ?? null, $until: opts.until ?? null, $presentation: PRESENTATION_SPEAKER });
-}
-function listOwners(db, opts = {}) {
-  const rows = db.query(`SELECT id, summary_json FROM calls c WHERE summarized_at IS NOT NULL AND summary_json IS NOT NULL
-       AND ($since IS NULL OR date(meeting_date) >= date($since))
-       AND ($until IS NULL OR date(meeting_date) <= date($until))
-       ${visibleClause()}`).all({ $since: opts.since ?? null, $until: opts.until ?? null });
-  const tasks = new Map;
-  const calls = new Map;
-  for (const r of rows) {
-    let items;
-    try {
-      items = JSON.parse(r.summary_json).action_items;
-    } catch {
-      continue;
-    }
-    if (!Array.isArray(items))
-      continue;
-    for (const it of items) {
-      if (!it || typeof it.task !== "string")
-        continue;
-      const owner = taskOwner(it.owner);
-      tasks.set(owner, (tasks.get(owner) ?? 0) + 1);
-      (calls.get(owner) ?? calls.set(owner, new Set).get(owner)).add(r.id);
-    }
-  }
-  return [...tasks].map(([owner, task_count]) => ({ owner, task_count, call_count: calls.get(owner).size })).sort((a, b) => b.task_count - a.task_count || a.owner.localeCompare(b.owner));
-}
-function getSpeakerNames(db, callId2) {
-  const rows = db.query("SELECT DISTINCT speaker_name FROM sentences WHERE call_id = ? AND speaker_name IS NOT NULL ORDER BY speaker_name").all(callId2);
-  return rows.map((r) => r.speaker_name);
-}
-function getSpeakerStats(db, callId2) {
-  return db.query(`SELECT speaker_name AS name,
-              COALESCE(SUM(end_time - start_time), 0) AS talk_seconds,
-              COUNT(*) AS sentence_count
-       FROM sentences
-       WHERE call_id = ? AND speaker_name IS NOT NULL
-       GROUP BY speaker_name
-       ORDER BY talk_seconds DESC, name`).all(callId2);
-}
-function getActionItems(db, opts = {}) {
-  const rows = db.query(`SELECT id, title, meeting_date, summary_json FROM calls c
-       WHERE summarized_at IS NOT NULL
-         AND ($since IS NULL OR date(meeting_date) >= date($since))
-         AND ($until IS NULL OR date(meeting_date) <= date($until))
-         ${visibleClause()}
-       ORDER BY meeting_date DESC`).all({ $since: opts.since ?? null, $until: opts.until ?? null });
-  const ownerNeedle = opts.owner?.toLowerCase();
-  const taskNeedle = opts.query?.toLowerCase();
-  const out = [];
-  for (const r of rows) {
-    if (!r.summary_json)
-      continue;
-    let items = [];
-    try {
-      const parsed = JSON.parse(r.summary_json);
-      if (Array.isArray(parsed.action_items))
-        items = parsed.action_items;
-    } catch {}
-    for (const it of items) {
-      if (!it || typeof it.task !== "string")
-        continue;
-      const owner = taskOwner(it.owner);
-      if (ownerNeedle && !owner.toLowerCase().includes(ownerNeedle))
-        continue;
-      if (opts.due_before && !(it.due && it.due <= opts.due_before))
-        continue;
-      if (taskNeedle && !it.task.toLowerCase().includes(taskNeedle))
-        continue;
-      out.push({ call_id: r.id, title: r.title, meeting_date: r.meeting_date, owner, task: it.task, due: it.due ?? null });
-    }
-  }
-  const offset = opts.offset ?? 0;
-  return out.slice(offset, opts.limit ? offset + opts.limit : undefined);
-}
-function listSummaryItems(db, kind, opts = {}) {
-  const rows = db.query(`SELECT id, title, meeting_date, summary_json FROM calls c
-     WHERE summarized_at IS NOT NULL AND summary_json IS NOT NULL
-       AND ($since IS NULL OR date(meeting_date) >= date($since))
-       AND ($until IS NULL OR date(meeting_date) <= date($until))
-       ${visibleClause()}
-     ORDER BY meeting_date DESC`).all({ $since: opts.since ?? null, $until: opts.until ?? null });
-  const needle = opts.query?.toLowerCase();
-  const out = [];
-  for (const r of rows) {
-    let arr;
-    try {
-      arr = JSON.parse(r.summary_json)[kind];
-    } catch {
-      continue;
-    }
-    if (Array.isArray(arr))
-      for (const t of arr) {
-        if (typeof t !== "string" || !t)
-          continue;
-        if (needle && !t.toLowerCase().includes(needle))
-          continue;
-        out.push({ call_id: r.id, title: r.title, meeting_date: r.meeting_date, text: t });
-      }
-  }
-  const offset = opts.offset ?? 0;
-  return out.slice(offset, opts.limit ? offset + opts.limit : undefined);
-}
-function relatedCalls(db, callId2, embedder, limit = 5, minScore = -Infinity) {
-  const m = readEmbedMeta(db);
-  if (!embedder || !metaMatchesEmbedder(m, embedder))
-    return [];
-  const dim = embedder.dim;
-  const self2 = db.query("SELECT embedding FROM summary_vectors WHERE call_id=?").get(callId2);
-  if (!self2)
-    return [];
-  const q = fromBlob(self2.embedding, dim);
-  const rows = db.query(`SELECT sv.call_id, sv.embedding, c.title, c.meeting_date
-     FROM summary_vectors sv JOIN calls c ON c.id = sv.call_id WHERE sv.call_id != $id ${visibleClause()}`).all({ $id: callId2 });
-  return rows.map((r) => ({ call_id: r.call_id, title: r.title, meeting_date: r.meeting_date, similarity: dot(q, fromBlob(r.embedding, dim)) })).filter((r) => r.similarity >= minScore).sort((a, b) => b.similarity - a.similarity).slice(0, limit);
-}
-async function searchWithinCall(db, callId2, query, deps = {}) {
-  const mode = deps.mode ?? "auto";
-  const limit = deps.limit ?? 5;
-  const ctx = deps.context ?? 2;
-  const call = getCall(db, callId2);
-  if (!call)
-    return { passages: [], degraded: false, note: "call not found" };
-  const hiddenInfo = (call.hidden ?? 0) !== 0 ? { hidden: true, hidden_reason: call.hidden_reason ?? null, duplicate_of: call.duplicate_of ?? null } : {};
-  const semanticOff = deps.semanticOff === true && !deps.embedder;
-  const centers = [];
-  if (mode !== "semantic" || semanticOff) {
-    const m = toFtsQuery(query);
-    if (m)
-      for (const r of db.query(`SELECT s.idx FROM sentences_fts JOIN sentences s ON s.id=sentences_fts.rowid WHERE sentences_fts MATCH $q AND s.call_id=$id ORDER BY bm25(sentences_fts)`).all({ $q: m, $id: callId2 }))
-        centers.push(r.idx);
-  }
-  const ranges = [];
-  let degraded = false;
-  let note;
-  if (mode !== "lexical" && semanticOff)
-    note = SEMANTIC_OFF_NOTE;
-  else if (mode !== "lexical") {
-    const m = readEmbedMeta(db);
-    const ready = deps.embedder && metaMatchesEmbedder(m, deps.embedder);
-    const usable = toFtsQuery(query) || toTrigramQuery(query);
-    if (!ready) {
-      degraded = true;
-      note = "semantic unavailable; lexical only";
-    } else if (usable.trim()) {
-      try {
-        const q = await getQueryEmbedding(db, deps.embedder, query, { attempts: 1, timeoutMs: QUERY_EMBED_TIMEOUT_MS });
-        const chunks = db.query("SELECT idx_from, idx_to, embedding FROM chunks WHERE call_id=?").all(callId2);
-        chunks.map((c) => ({ c, score: dot(q, fromBlob(c.embedding, deps.embedder.dim)) })).sort((a, b) => b.score - a.score).slice(0, limit).forEach((x) => ranges.push({ idxFrom: x.c.idx_from, idxTo: x.c.idx_to }));
-      } catch {
-        degraded = true;
-        note = "semantic failed; lexical only";
-      }
-    }
-  }
-  const centerSpecs = centers.map((c) => ({ center: c }));
-  const rangeSpecs = ranges;
-  const specs = [];
-  for (let i = 0;i < Math.max(centerSpecs.length, rangeSpecs.length); i++) {
-    if (i < centerSpecs.length)
-      specs.push(centerSpecs[i]);
-    if (i < rangeSpecs.length)
-      specs.push(rangeSpecs[i]);
-  }
-  return { passages: buildPassagesForCall(db, callId2, specs, ctx, limit), degraded, ...note === undefined ? {} : { note }, ...hiddenInfo };
-}
-var SEMANTIC_MIN_SCORE = 0.46, HEADLINE_MIN_SCORE = 0.45, QUERY_EMBED_TIMEOUT_MS = 5000, HEADLINE_BOOST = 0.1, SEMANTIC_OFF_NOTE = "semantic search is off (embed_provider none): keyword results only", MAX_SUMMARY_ATTEMPTS = 3, SUMMARY_BACKOFF_MS, NEEDS_SUMMARY = `EXISTS (SELECT 1 FROM sentences s WHERE s.call_id = c.id)
-  AND (c.summarized_at IS NULL OR (c.transcript_hash IS NOT NULL AND c.summary_hash IS NOT c.transcript_hash))`;
-var init_queries = __esm(() => {
-  init_vectors();
-  init_prompt();
-  init_speakers();
-  SUMMARY_BACKOFF_MS = [60 * 60000, 6 * 60 * 60000, 24 * 60 * 60000];
 });
 
 // src/recorder/stt/monitor.ts
-import { existsSync as existsSync14, readdirSync as readdirSync9 } from "fs";
-import { join as join18 } from "path";
+import { existsSync as existsSync16, readdirSync as readdirSync10 } from "fs";
+import { join as join22 } from "path";
 async function probeStt(stt, apiKey, fetchImpl) {
   try {
     await createSttProvider(stt, apiKey).transcribe(new Int16Array(PROBE_SAMPLES), { language: "en", encode: null, timeouts: [60000], fetch: fetchImpl });
@@ -40079,28 +42279,28 @@ async function probeStt(stt, apiKey, fetchImpl) {
   }
 }
 function accountWaits(callsDir) {
-  if (!existsSync14(callsDir))
+  if (!existsSync16(callsDir))
     return [];
-  return readdirSync9(callsDir).sort().filter((name) => {
-    if (!CALL_ID.test(name) || existsSync14(join18(callsDir, name, "done.json")))
+  return readdirSync10(callsDir).sort().filter((name) => {
+    if (!CALL_ID.test(name) || existsSync16(join22(callsDir, name, "done.json")))
       return false;
-    return waitsOnAccount(readJson(join18(callsDir, name, "attempts.json")));
+    return waitsOnAccount(readJson(join22(callsDir, name, "attempts.json")));
   });
 }
 function unreachableWaits(callsDir) {
-  if (!existsSync14(callsDir))
+  if (!existsSync16(callsDir))
     return [];
-  return readdirSync9(callsDir).sort().filter((name) => {
-    if (!CALL_ID.test(name) || existsSync14(join18(callsDir, name, "done.json")))
+  return readdirSync10(callsDir).sort().filter((name) => {
+    if (!CALL_ID.test(name) || existsSync16(join22(callsDir, name, "done.json")))
       return false;
-    const a = readJson(join18(callsDir, name, "attempts.json"));
+    const a = readJson(join22(callsDir, name, "attempts.json"));
     return a !== null && typeof a.nextAt === "number" && a.unreachable === true;
   });
 }
 function releaseAccountWaits(callsDir, log2, names = accountWaits(callsDir)) {
   const released = [];
   for (const name of names) {
-    const path = join18(callsDir, name, "attempts.json");
+    const path = join22(callsDir, name, "attempts.json");
     try {
       const { nextAt: _nextAt, ...rest } = readJson(path) ?? {};
       writeJsonAtomic2(path, rest);
@@ -40222,467 +42422,19 @@ var init_monitor = __esm(() => {
   ACCOUNT_TEXT = /HTTP 40[123]\b/u;
 });
 
-// src/db/schema.sql
-var schema_default = `-- \`calls\` as it first shipped. Every later column is appended by migrate() from ADDED_CALL_COLUMNS in
--- src/db/index.ts (ALTER TABLE ADD COLUMN), so a fresh database and a migrated old one have the same columns:
---   action_items, summary_model, summarized_at, summary_error, indexed_at, indexed_hash,
---   promises_pushed_at, promises_error (inert since v9: nothing reads or writes them),
---   v9: source, language, meeting_code, hidden, hidden_reason, duplicate_of, transcript_hash, summary_hash,
---       summary_attempts, summary_next_at, summary_error_kind, summary_usage, gaps
--- sentences.kind (v10) is in the CREATE TABLE below for fresh databases and ALTER-added to older tables by migrate().
--- fireflies_created_at holds any source's creation time (MeetingTranscript.sourceCreatedAt). Columns are never
--- dropped or renamed in the release that stops using them: an older version must still run on a newer schema.
-CREATE TABLE IF NOT EXISTS calls (
-  id                   TEXT PRIMARY KEY,
-  title                TEXT,
-  meeting_date         TEXT,
-  duration             REAL,
-  host_email           TEXT,
-  organizer_email      TEXT,
-  meeting_link         TEXT,
-  calendar_type        TEXT,
-  transcript_url       TEXT,
-  overview             TEXT,
-  short_summary        TEXT,
-  summary_json         TEXT,
-  fireflies_created_at TEXT,
-  synced_at            TEXT
-);
-
-CREATE TABLE IF NOT EXISTS speakers (
-  call_id    TEXT NOT NULL,
-  speaker_id INTEGER NOT NULL,
-  name       TEXT,
-  PRIMARY KEY (call_id, speaker_id)
-);
-
-CREATE TABLE IF NOT EXISTS sentences (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  call_id      TEXT NOT NULL,
-  idx          INTEGER NOT NULL,
-  speaker_id   INTEGER,
-  speaker_name TEXT,
-  text         TEXT NOT NULL,
-  start_time   REAL,
-  end_time     REAL,
-  sentiment    TEXT,
-  -- NULL for speech; 'chat' or 'chat_private' for a message typed into the call's chat (v10). Appended last, so a
-  -- fresh table and an ALTER-migrated one have the same column order.
-  kind         TEXT,
-  UNIQUE (call_id, idx)
-);
-CREATE INDEX IF NOT EXISTS idx_sentences_call ON sentences (call_id, idx);
-CREATE INDEX IF NOT EXISTS idx_sentences_speaker ON sentences (speaker_name);
-
-CREATE TABLE IF NOT EXISTS participants (
-  call_id TEXT NOT NULL,
-  email   TEXT,
-  name    TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_participants_call ON participants (call_id);
-
-CREATE TABLE IF NOT EXISTS sync_state (
-  id              INTEGER PRIMARY KEY CHECK (id = 1),
-  last_synced_at  TEXT
-);
-INSERT OR IGNORE INTO sync_state (id, last_synced_at) VALUES (1, NULL);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS sentences_fts USING fts5(
-  text,
-  content='sentences',
-  content_rowid='id'
-);
-
-CREATE TRIGGER IF NOT EXISTS sentences_ai AFTER INSERT ON sentences BEGIN
-  INSERT INTO sentences_fts(rowid, text) VALUES (new.id, new.text);
-END;
-
-CREATE TRIGGER IF NOT EXISTS sentences_ad AFTER DELETE ON sentences BEGIN
-  INSERT INTO sentences_fts(sentences_fts, rowid, text) VALUES ('delete', old.id, old.text);
-END;
-
-CREATE TRIGGER IF NOT EXISTS sentences_au AFTER UPDATE ON sentences BEGIN
-  INSERT INTO sentences_fts(sentences_fts, rowid, text) VALUES ('delete', old.id, old.text);
-  INSERT INTO sentences_fts(rowid, text) VALUES (new.id, new.text);
-END;
-
-CREATE VIRTUAL TABLE IF NOT EXISTS sentences_trigram USING fts5(
-  text,
-  content='sentences',
-  content_rowid='id',
-  tokenize='trigram'
-);
-
-CREATE TRIGGER IF NOT EXISTS sentences_trigram_ai AFTER INSERT ON sentences BEGIN
-  INSERT INTO sentences_trigram(rowid, text) VALUES (new.id, new.text);
-END;
-
-CREATE TRIGGER IF NOT EXISTS sentences_trigram_ad AFTER DELETE ON sentences BEGIN
-  INSERT INTO sentences_trigram(sentences_trigram, rowid, text) VALUES ('delete', old.id, old.text);
-END;
-
-CREATE TRIGGER IF NOT EXISTS sentences_trigram_au AFTER UPDATE ON sentences BEGIN
-  INSERT INTO sentences_trigram(sentences_trigram, rowid, text) VALUES ('delete', old.id, old.text);
-  INSERT INTO sentences_trigram(rowid, text) VALUES (new.id, new.text);
-END;
-
-CREATE VIRTUAL TABLE IF NOT EXISTS calls_fts USING fts5(
-  call_id UNINDEXED,
-  content
-);
-
-CREATE TRIGGER IF NOT EXISTS calls_fts_ai AFTER INSERT ON calls BEGIN
-  INSERT INTO calls_fts(call_id, content)
-  VALUES (new.id, coalesce(new.title,'')||' '||coalesce(new.overview,'')||' '||coalesce(new.short_summary,'')||' '||coalesce(new.action_items,'')||' '||coalesce(new.summary_json,''));
-END;
-
-CREATE TRIGGER IF NOT EXISTS calls_fts_ad AFTER DELETE ON calls BEGIN
-  DELETE FROM calls_fts WHERE call_id = old.id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS calls_fts_au AFTER UPDATE ON calls BEGIN
-  DELETE FROM calls_fts WHERE call_id = old.id;
-  INSERT INTO calls_fts(call_id, content)
-  VALUES (new.id, coalesce(new.title,'')||' '||coalesce(new.overview,'')||' '||coalesce(new.short_summary,'')||' '||coalesce(new.action_items,'')||' '||coalesce(new.summary_json,''));
-END;
-
--- Semantic vectors (round 7): stored as Float32Array BLOBs, searched in-process.
-CREATE TABLE IF NOT EXISTS chunks (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  call_id    TEXT NOT NULL,
-  idx_from   INTEGER NOT NULL,
-  idx_to     INTEGER NOT NULL,
-  start_time REAL,
-  end_time   REAL,
-  embedding  BLOB NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_chunks_call ON chunks (call_id);
-
-CREATE TABLE IF NOT EXISTS summary_vectors (
-  call_id   TEXT PRIMARY KEY,
-  embedding BLOB NOT NULL
-);
-
--- Headline vector (round 12): title-only embedding per call, a non-diluted
--- "this is the call" signal. Searched in-process like chunks/bullets.
-CREATE TABLE IF NOT EXISTS headline_vectors (
-  call_id   TEXT PRIMARY KEY,
-  embedding BLOB NOT NULL
-);
-
--- Per-bullet summary vectors (round 12): one vector per summary bullet, so a
--- focused topic isn't diluted by the whole overview. summary_vectors (whole)
--- stays for find_related_calls; these are for search.
-CREATE TABLE IF NOT EXISTS summary_bullets (
-  call_id   TEXT NOT NULL,
-  ord       INTEGER NOT NULL,
-  embedding BLOB NOT NULL,
-  PRIMARY KEY (call_id, ord)
-);
-CREATE INDEX IF NOT EXISTS idx_summary_bullets_call ON summary_bullets (call_id);
-
-CREATE TABLE IF NOT EXISTS embed_meta (
-  id          INTEGER PRIMARY KEY CHECK (id = 1),
-  model       TEXT,
-  dim         INTEGER,
-  vec_version INTEGER NOT NULL DEFAULT 0,
-  -- Provider that built the index (voyage/openai). NULL = record from before schema 8:
-  -- provider unknown, index considered compatible with any provider. In old databases
-  -- ALTER adds the column at the end: append new columns only, so column order stays
-  -- the same in fresh and migrated databases.
-  provider    TEXT
-);
-
-CREATE TABLE IF NOT EXISTS query_cache (
-  query     TEXT NOT NULL,
-  model     TEXT NOT NULL,
-  embedding BLOB NOT NULL,
-  PRIMARY KEY (query, model)
-);
-
--- Note: the idx_calls_meeting_date / idx_calls_summarized / idx_calls_hidden indexes
--- live in migrate(), guarded by column existence \u2014 a pre-existing \`calls\` table may
--- lack those columns (CREATE TABLE IF NOT EXISTS is a no-op there).
-`;
-var init_schema = () => {};
-
-// src/db/index.ts
-import { Database } from "bun:sqlite";
-import { mkdirSync as mkdirSync10 } from "fs";
-import { dirname as dirname9 } from "path";
-function openDb(path, opts = {}) {
-  if (path !== ":memory:" && path !== "") {
-    mkdirSync10(dirname9(path), { recursive: true });
-  }
-  const busyTimeoutMs = Math.max(0, Math.round(opts.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS));
-  const db = new Database(path);
-  try {
-    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
-    enableWal(db, busyTimeoutMs);
-    db.exec("PRAGMA foreign_keys = ON;");
-  } catch (error) {
-    db.close();
-    throw error;
-  }
-  return db;
-}
-function enableWal(db, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  for (;; ) {
-    try {
-      db.exec("PRAGMA journal_mode = WAL;");
-      return;
-    } catch (error) {
-      if (!isBusy(error) || Date.now() > deadline)
-        throw error;
-      Bun.sleepSync(10 + Math.random() * 40);
-    }
-  }
-}
-function openDbReadonly(path) {
-  const db = new Database(path, { readonly: true });
-  db.exec("PRAGMA busy_timeout = 5000;");
-  return db;
-}
-function meetingCodeFromLink(link) {
-  if (!link)
-    return null;
-  let url;
-  try {
-    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//iu.test(link) ? link : `https://${link}`);
-  } catch {
-    return null;
-  }
-  if (url.hostname.toLowerCase() !== "meet.google.com")
-    return null;
-  const segment = url.pathname.split("/").filter((part) => part.trim() !== "").at(-1)?.trim().toLowerCase() ?? "";
-  return /^[a-z]{3}-[a-z]{4}-[a-z]{3}$/u.test(segment) ? segment : null;
-}
-function migrate(db, opts = {}) {
-  const log2 = opts.log ?? ((line) => console.error(line));
-  if (db.inTransaction)
-    return migrateSteps(db, log2);
-  const current = userVersion(db);
-  if (current > CURRENT_SCHEMA_VERSION) {
-    log2(`database schema ${current} is newer than this version of meet-assistant (${CURRENT_SCHEMA_VERSION}); leaving it as it is`);
-    return { from: current, to: current, newer: true };
-  }
-  if (current === CURRENT_SCHEMA_VERSION && upToDate(db))
-    return { from: current, to: current, newer: false };
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const result = migrateSteps(db, log2);
-    db.exec("COMMIT");
-    return result;
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {}
-    throw error;
-  }
-}
-function upToDate(db) {
-  const tables = new Set(db.query("SELECT name FROM sqlite_master WHERE type IN ('table','index')").all().map((r) => r.name));
-  if (!tables.has("calls") || !tables.has("idx_calls_hidden"))
-    return false;
-  const columns = columnsOf(db, "calls");
-  return ADDED_CALL_COLUMNS.every((col) => columns.has(col.name));
-}
-function userVersion(db) {
-  return db.query("PRAGMA user_version").get().user_version;
-}
-function columnsOf(db, table) {
-  return new Set(db.query(`PRAGMA table_info(${table})`).all().map((c) => c.name));
-}
-function migrateSteps(db, log2) {
-  const before = userVersion(db);
-  if (before > CURRENT_SCHEMA_VERSION) {
-    log2(`database schema ${before} is newer than this version of meet-assistant (${CURRENT_SCHEMA_VERSION}); leaving it as it is`);
-    return { from: before, to: before, newer: true };
-  }
-  db.exec(schema_default);
-  const existing = columnsOf(db, "calls");
-  for (const col of ADDED_CALL_COLUMNS) {
-    if (!existing.has(col.name))
-      db.exec(`ALTER TABLE calls ADD COLUMN ${col.name} ${col.decl}`);
-  }
-  const cols = columnsOf(db, "calls");
-  if (cols.has("meeting_date")) {
-    db.exec("CREATE INDEX IF NOT EXISTS idx_calls_meeting_date ON calls (meeting_date DESC);");
-    if (cols.has("summarized_at")) {
-      db.exec("CREATE INDEX IF NOT EXISTS idx_calls_summarized ON calls (summarized_at, meeting_date);");
-    }
-    if (cols.has("hidden")) {
-      db.exec("CREATE INDEX IF NOT EXISTS idx_calls_hidden ON calls (hidden, meeting_date DESC);");
-    }
-  }
-  const version = before;
-  if (version < 1) {
-    db.exec("UPDATE calls SET overview = NULL, short_summary = NULL, summary_json = NULL");
-    db.exec("PRAGMA user_version = 1");
-  }
-  if (version < 2) {
-    db.exec("DELETE FROM calls_fts");
-    db.exec(`INSERT INTO calls_fts(call_id, content)
-       SELECT id, coalesce(title,'')||' '||coalesce(overview,'')||' '||coalesce(short_summary,'')||' '||coalesce(action_items,'')||' '||coalesce(summary_json,'') FROM calls`);
-    db.exec("PRAGMA user_version = 2");
-  }
-  if (version < 3) {
-    db.exec("INSERT INTO sentences_trigram(sentences_trigram) VALUES('rebuild')");
-    db.exec("PRAGMA user_version = 3");
-  }
-  if (version < 4) {
-    db.exec("PRAGMA user_version = 4");
-  }
-  if (version < 5) {
-    db.exec("PRAGMA user_version = 5");
-  }
-  if (version < 6) {
-    if (!columnsOf(db, "embed_meta").has("vec_version"))
-      db.exec("ALTER TABLE embed_meta ADD COLUMN vec_version INTEGER NOT NULL DEFAULT 0");
-    db.exec("PRAGMA user_version = 6");
-  }
-  if (version < 7) {
-    db.exec("PRAGMA user_version = 7");
-  }
-  if (version < 8) {
-    if (!columnsOf(db, "embed_meta").has("provider"))
-      db.exec("ALTER TABLE embed_meta ADD COLUMN provider TEXT");
-    db.exec("PRAGMA user_version = 8");
-  }
-  if (version < 9) {
-    db.exec("UPDATE calls SET source = 'fireflies' WHERE source IS NULL AND instr(id, ':') = 0");
-    db.exec("UPDATE calls SET source = 'files' WHERE source IS NULL AND id LIKE 'local:%'");
-    if (cols.has("meeting_link")) {
-      const links = db.query("SELECT id, meeting_link FROM calls WHERE meeting_code IS NULL AND meeting_link IS NOT NULL").all();
-      const setCode = db.prepare("UPDATE calls SET meeting_code = ? WHERE id = ?");
-      for (const row of links) {
-        const code = meetingCodeFromLink(row.meeting_link);
-        if (code !== null)
-          setCode.run(code, row.id);
-      }
-    }
-    db.exec("PRAGMA user_version = 9");
-  }
-  if (version < 10) {
-    if (!columnsOf(db, "sentences").has("kind"))
-      db.exec("ALTER TABLE sentences ADD COLUMN kind TEXT");
-    db.exec("PRAGMA user_version = 10");
-  }
-  return { from: before, to: CURRENT_SCHEMA_VERSION, newer: false };
-}
-var CURRENT_SCHEMA_VERSION = 10, DEFAULT_BUSY_TIMEOUT_MS = 5000, isBusy = (error) => error?.code === "SQLITE_BUSY", ADDED_CALL_COLUMNS;
-var init_db = __esm(() => {
-  init_schema();
-  ADDED_CALL_COLUMNS = [
-    { name: "action_items", decl: "TEXT" },
-    { name: "summary_model", decl: "TEXT" },
-    { name: "summarized_at", decl: "TEXT" },
-    { name: "summary_error", decl: "TEXT" },
-    { name: "indexed_at", decl: "TEXT" },
-    { name: "indexed_hash", decl: "TEXT" },
-    { name: "promises_pushed_at", decl: "TEXT" },
-    { name: "promises_error", decl: "TEXT" },
-    { name: "source", decl: "TEXT" },
-    { name: "language", decl: "TEXT" },
-    { name: "meeting_code", decl: "TEXT" },
-    { name: "hidden", decl: "INTEGER NOT NULL DEFAULT 0" },
-    { name: "hidden_reason", decl: "TEXT" },
-    { name: "duplicate_of", decl: "TEXT" },
-    { name: "transcript_hash", decl: "TEXT" },
-    { name: "summary_hash", decl: "TEXT" },
-    { name: "summary_attempts", decl: "INTEGER NOT NULL DEFAULT 0" },
-    { name: "summary_next_at", decl: "TEXT" },
-    { name: "summary_error_kind", decl: "TEXT" },
-    { name: "summary_usage", decl: "TEXT" },
-    { name: "gaps", decl: "TEXT" }
-  ];
-});
-
 // src/core/transcript.ts
 var LATE_GAP = "arrived_late";
-
-// src/db/repository.ts
-import { createHash as createHash6 } from "crypto";
-function transcriptHash(turns) {
-  const hash = createHash6("sha256");
-  for (const t of turns)
-    hash.update(JSON.stringify([t.speakerName, t.text, t.startTime])).update(`
-`);
-  return hash.digest("hex");
-}
-function upsertTranscript(db, t, syncedAt) {
-  const run = db.transaction(() => {
-    const meetingCode = t.meetingCode !== undefined ? t.meetingCode : meetingCodeFromLink(t.meetingLink);
-    db.prepare(`INSERT INTO calls (id, title, meeting_date, duration, host_email, organizer_email,
-        meeting_link, calendar_type, transcript_url, fireflies_created_at, synced_at,
-        source, language, meeting_code, gaps)
-       VALUES ($id, $title, $meeting_date, $duration, $host_email, $organizer_email,
-        $meeting_link, $calendar_type, $transcript_url, $fireflies_created_at, $synced_at,
-        $source, $language, $meeting_code, $gaps)
-       ON CONFLICT(id) DO UPDATE SET
-        title=excluded.title, meeting_date=excluded.meeting_date, duration=excluded.duration,
-        host_email=excluded.host_email, organizer_email=excluded.organizer_email,
-        meeting_link=excluded.meeting_link, calendar_type=excluded.calendar_type,
-        transcript_url=excluded.transcript_url, synced_at=excluded.synced_at,
-        source=coalesce(excluded.source, calls.source), language=coalesce(excluded.language, calls.language),
-        meeting_code=coalesce(excluded.meeting_code, calls.meeting_code), gaps=coalesce(excluded.gaps, calls.gaps)`).run({
-      $id: t.id,
-      $title: t.title,
-      $meeting_date: t.meetingDate,
-      $duration: t.duration,
-      $host_email: t.hostEmail,
-      $organizer_email: t.organizerEmail,
-      $meeting_link: t.meetingLink,
-      $calendar_type: t.calendarType,
-      $transcript_url: t.sourceUrl,
-      $fireflies_created_at: t.sourceCreatedAt,
-      $synced_at: syncedAt,
-      $source: t.source ?? null,
-      $language: t.language ?? null,
-      $meeting_code: meetingCode ?? null,
-      $gaps: t.gaps === undefined || t.gaps === null ? null : JSON.stringify(t.gaps)
-    });
-    if (!t.turns.length)
-      return;
-    db.prepare("DELETE FROM speakers WHERE call_id = ?").run(t.id);
-    db.prepare("DELETE FROM participants WHERE call_id = ?").run(t.id);
-    db.prepare("DELETE FROM sentences WHERE call_id = ?").run(t.id);
-    const insSpeaker = db.prepare("INSERT OR IGNORE INTO speakers (call_id, speaker_id, name) VALUES (?, ?, ?)");
-    for (const s of t.speakers)
-      insSpeaker.run(t.id, s.id, s.name);
-    const insPart = db.prepare("INSERT INTO participants (call_id, email, name) VALUES (?, ?, ?)");
-    for (const p of t.participants)
-      insPart.run(t.id, p.email, p.name);
-    const insSent = db.prepare(`INSERT INTO sentences (call_id, idx, speaker_id, speaker_name, text, start_time, end_time, sentiment, kind)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    for (const s of t.turns) {
-      insSent.run(t.id, s.index, s.speakerId, s.speakerName, s.text, s.startTime, s.endTime, s.sentiment, s.kind ?? null);
-    }
-    db.prepare(`UPDATE calls SET
-         summary_attempts = CASE WHEN transcript_hash IS $hash THEN summary_attempts ELSE 0 END,
-         summary_next_at = CASE WHEN transcript_hash IS $hash THEN summary_next_at ELSE NULL END,
-         summary_error_kind = CASE WHEN transcript_hash IS $hash THEN summary_error_kind ELSE NULL END,
-         summary_error = CASE WHEN transcript_hash IS $hash THEN summary_error ELSE NULL END,
-         transcript_hash = $hash
-       WHERE id = $id`).run({ $hash: transcriptHash(t.turns), $id: t.id });
-  });
-  run();
-}
-var init_repository = __esm(() => {
-  init_db();
-});
 
 // package.json
 var package_default;
 var init_package = __esm(() => {
   package_default = {
     name: "meet-assistant",
-    version: "0.9.11",
+    version: "0.10.0",
     type: "module",
     engines: { bun: ">=1.3.14" },
     bin: { "meet-assistant": "./src/cli/main.ts" },
-    scripts: { test: "bun test --parallel=4", check: "bun run test && bunx tsc --noEmit", start: "bun run src/cli/main.ts", release: "bun scripts/release.ts" },
+    scripts: { test: "bun test --parallel=4 --timeout=30000", check: "bun run test && bunx tsc --noEmit", start: "bun run src/cli/main.ts", release: "bun scripts/release.ts" },
     dependencies: { "@modelcontextprotocol/sdk": "^1.0.0", libflacjs: "5.6.0", zod: "^3.23.0" },
     devDependencies: { "@types/bun": "1.3.14", typescript: "7.0.2", "@phosphor-icons/core": "^2.1.1", "@types/chrome": "0.0.287", "happy-dom": "20.11.2" }
   };
@@ -40739,9 +42491,9 @@ function hideOverlapping(db, id, captionsOnly = () => false) {
 var COVERS_MOST = 0.5, pageOfCallId = (id) => id.replace(/^meet:/u, "").replace(/-part\d+$/u, "");
 
 // src/store/outbox.ts
-import { createHash as createHash7 } from "crypto";
-import { existsSync as existsSync15, readdirSync as readdirSync10, statSync as statSync10 } from "fs";
-import { join as join19 } from "path";
+import { createHash as createHash10 } from "crypto";
+import { existsSync as existsSync17, lstatSync as lstatSync9, readdirSync as readdirSync11, statSync as statSync10 } from "fs";
+import { join as join23 } from "path";
 function isTransient(error) {
   if (error instanceof PermanentIngestError || error instanceof TranscriptInvalid)
     return false;
@@ -40751,23 +42503,6 @@ function isTransient(error) {
   if (typeof code === "string" && /^E[A-Z]+$/u.test(code))
     return true;
   return false;
-}
-function recorderCallId(page, part) {
-  return part > 1 ? `meet:${page}-part${part}` : `meet:${page}`;
-}
-function partOf(callsDir, name, names) {
-  const own = readJson(join19(callsDir, name, "part.json"))?.part;
-  if (typeof own === "number" && Number.isInteger(own) && own >= 1)
-    return own;
-  const page = pageOf(name);
-  const siblings = names.filter((n) => pageOf(n) === page).sort((a, b) => suffix(a) - suffix(b));
-  const at = siblings.indexOf(name);
-  if (at <= 0)
-    return 1;
-  const previous = siblings[at - 1];
-  const previousPart = partOf(callsDir, previous, siblings.slice(0, at));
-  const previousStatus = readJson(join19(callsDir, previous, "done.json"))?.status;
-  return previousStatus === "not_joined" || previousStatus === "empty" ? previousPart : previousPart + 1;
 }
 function toMeetingTranscript(id, t, debug, late = []) {
   const start = debug?.callStartMs;
@@ -40850,7 +42585,7 @@ class Outbox {
     return this.running;
   }
   hashOf(dir) {
-    const path = join19(dir, "transcript.json");
+    const path = join23(dir, "transcript.json");
     let stamp;
     try {
       const s = statSync10(path);
@@ -40867,7 +42602,7 @@ class Outbox {
   }
   lateOf(dir) {
     const stat = (file) => {
-      const s = statSync10(join19(dir, file));
+      const s = statSync10(join23(dir, file));
       return `${s.ino}:${s.size}:${s.mtimeMs}`;
     };
     let stamp;
@@ -40895,12 +42630,12 @@ class Outbox {
   candidates(names) {
     const out = [];
     for (const name of names) {
-      const dir = join19(this.o.callsDir, name);
+      const dir = join23(this.o.callsDir, name);
       try {
-        const dbPath = join19(dir, "db.json");
-        if (!existsSync15(dbPath))
+        const dbPath = join23(dir, "db.json");
+        if (!existsSync17(dbPath))
           continue;
-        if (readJson(join19(dir, "done.json"))?.status !== "published")
+        if (readJson(join23(dir, "done.json"))?.status !== "published")
           continue;
         const db = readJson(dbPath);
         const file = typeof db === "object" && db !== null && !Array.isArray(db) ? db : {};
@@ -40916,20 +42651,25 @@ class Outbox {
       return;
     let names = [];
     try {
-      if (existsSync15(this.o.callsDir))
-        names = readdirSync10(this.o.callsDir).filter((name) => CALL_ID.test(name));
+      names = this.directoryNames();
     } catch (error) {
       this.o.log(`outbox cannot read ${this.o.callsDir}: ${String(error)}`);
       return;
     }
     const candidates = this.candidates(names);
     const owners = new Map;
-    const oldestFirst = [...candidates].sort((a, b) => suffix(a.name) - suffix(b.name));
+    const oldestFirst = [...candidates].sort((a, b) => partSuffix(a.name) - partSuffix(b.name));
     for (const c of oldestFirst)
       if (typeof c.db.id === "string" && !owners.has(c.db.id))
         owners.set(c.db.id, c.name);
     const counts = { pending: 0, failed: 0 };
-    for (const c of candidates) {
+    for (const candidate of candidates) {
+      if (!lstatSync9(candidate.dir, { throwIfNoEntry: false })?.isDirectory())
+        continue;
+      const marker2 = readJson(join23(candidate.dir, "db.json"));
+      if (marker2?.skipped === true)
+        continue;
+      const c = { ...candidate, db: typeof marker2 === "object" && marker2 !== null && !Array.isArray(marker2) ? marker2 : {} };
       const hash = this.hashOf(c.dir);
       if (c.db.hash !== undefined && c.db.hash === hash && (c.db.late ?? null) === this.lateOf(c.dir).key) {
         const failed = typeof c.db.error === "string";
@@ -40965,13 +42705,12 @@ class Outbox {
     const cleared = [];
     let names = [];
     try {
-      if (existsSync15(this.o.callsDir))
-        names = readdirSync10(this.o.callsDir).filter((name) => CALL_ID.test(name));
+      names = this.directoryNames();
     } catch (error) {
       this.o.log(`outbox cannot read ${this.o.callsDir}: ${String(error)}`);
     }
     for (const name of names) {
-      const path = join19(this.o.callsDir, name, "db.json");
+      const path = join23(this.o.callsDir, name, "db.json");
       const db = readJson(path);
       if (typeof db !== "object" || db === null || typeof db.error !== "string")
         continue;
@@ -40987,12 +42726,14 @@ class Outbox {
     this.run();
     return cleared;
   }
+  directoryNames() {
+    if (!existsSync17(this.o.callsDir))
+      return [];
+    return readdirSync11(this.o.callsDir, { withFileTypes: true }).filter((entry2) => entry2.isDirectory() && CALL_ID.test(entry2.name)).map((entry2) => entry2.name);
+  }
   ingest(db, c, names, owners) {
-    if (readJson(join19(c.dir, "done.json"))?.status !== "published")
+    if (readJson(join23(c.dir, "done.json"))?.status !== "published")
       return "gone";
-    const now = readJson(join19(c.dir, "db.json"));
-    if (typeof now === "object" && now !== null && !Array.isArray(now))
-      c = { ...c, db: now };
     let id = typeof c.db.id === "string" ? c.db.id : null;
     let hash = null;
     const late = this.lateOf(c.dir);
@@ -41001,17 +42742,19 @@ class Outbox {
       const read2 = readTranscriptFile(c.dir);
       if (read2 === null)
         throw new PermanentIngestError("published without transcript.json");
-      hash = createHash7("sha256").update(read2.text).digest("hex");
+      hash = createHash10("sha256").update(read2.text).digest("hex");
       id ??= recorderCallId(pageOf(c.name), partOf(this.o.callsDir, c.name, names));
+      if (this.o.removalReserved?.(id))
+        return "retry";
       const owner = owners.get(id);
       if (owner !== undefined && owner !== c.name)
         throw new PermanentIngestError(`${id} already belongs to ${owner}`);
-      const debug = readJson(join19(c.dir, "debug.json"));
+      const debug = readJson(join23(c.dir, "debug.json"));
       const meeting = toMeetingTranscript(id, read2.transcript, debug, late.stretches);
       const callId2 = id;
       const captionsOnly = (other) => {
         const name = owners.get(other);
-        const of = other === callId2 ? debug : name === undefined ? null : readJson(join19(this.o.callsDir, name, "debug.json"));
+        const of = other === callId2 ? debug : name === undefined ? null : readJson(join23(this.o.callsDir, name, "debug.json"));
         return of?.noAudio === true;
       };
       let dedupe = null;
@@ -41023,7 +42766,7 @@ class Outbox {
       }).immediate();
       if (this.o.stillCurrent?.() === false)
         throw Object.assign(new Error("the database file was replaced while the call was written"), { code: "EDBMOVED" });
-      writeJsonAtomic2(join19(c.dir, "db.json"), { id, hash, ...lateKey, at: new Date(this.now()).toISOString() });
+      writeJsonAtomic2(join23(c.dir, "db.json"), { id, hash, ...lateKey, at: new Date(this.now()).toISOString() });
       owners.set(id, c.name);
       this.retry.delete(retryKey(c, hash));
       const d = dedupe;
@@ -41054,7 +42797,7 @@ class Outbox {
       this.retry.delete(key2);
       try {
         const record2 = { ...id !== null && c.db.id === id ? { id } : {}, error: text, hash: this.hashOf(c.dir), ...lateKey, at: new Date(this.now()).toISOString(), version: this.version() };
-        writeJsonAtomic2(join19(c.dir, "db.json"), record2);
+        writeJsonAtomic2(join23(c.dir, "db.json"), record2);
       } catch (writeError) {
         this.o.log(`could not record the failed ingest of ${c.name}: ${String(writeError)}`);
       }
@@ -41063,11 +42806,9 @@ class Outbox {
     }
   }
 }
-var OUTBOX_BACKOFF_MS, PermanentIngestError, TRANSIENT_SQLITE, pageOf = (name) => name.replace(/~\d+$/u, ""), suffix = (name) => {
-  const m = /~(\d+)$/u.exec(name);
-  return m === null ? Infinity : Number(m[1]);
-}, round2 = (n) => Math.round(n * 100) / 100, turn2 = () => new Promise((resolve2) => setImmediate(resolve2)), retryKey = (c, hash) => hash ?? `dir:${c.name}`, NO_LATE;
+var OUTBOX_BACKOFF_MS, PermanentIngestError, TRANSIENT_SQLITE, round2 = (n) => Math.round(n * 100) / 100, turn2 = () => new Promise((resolve2) => setImmediate(resolve2)), retryKey = (c, hash) => hash ?? `dir:${c.name}`, NO_LATE;
 var init_outbox = __esm(() => {
+  init_parts();
   init_shared();
   init_db();
   init_repository();
@@ -41082,91 +42823,6 @@ var init_outbox = __esm(() => {
   };
   TRANSIENT_SQLITE = /^SQLITE_(?:BUSY|LOCKED|IOERR|FULL|CANTOPEN|PROTOCOL|NOMEM|INTERRUPT|READONLY|CORRUPT|NOTADB|SCHEMA|ERROR)/u;
   NO_LATE = { stretches: [], key: null };
-});
-
-// src/summarize/schema.ts
-function scopeOf(kind) {
-  return CALL_FAILURE_KINDS.includes(kind) ? "call" : "provider";
-}
-function summaryFailure(message, kind = "unknown", scope = scopeOf(kind), retryAt) {
-  return retryAt === undefined ? { ok: false, message, kind, scope } : { ok: false, message, kind, scope, retryAt };
-}
-function adaptiveTimeoutMs(transcriptChars, override = null) {
-  if (override !== null && override > 0)
-    return override;
-  return Math.min(30 * 60000, 180000 + Math.ceil(Math.max(0, transcriptChars) / 1000) * 4000);
-}
-function isRecord(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function isStringArray(value) {
-  return Array.isArray(value) && value.every((item) => typeof item === "string");
-}
-function decodeSummary(value) {
-  if (!isRecord(value))
-    return null;
-  if (typeof value.overview !== "string" || typeof value.short_summary !== "string")
-    return null;
-  if (!Array.isArray(value.action_items) || !value.action_items.every((item) => isRecord(item) && typeof item.owner === "string" && typeof item.task === "string" && (typeof item.due === "string" || item.due === null)))
-    return null;
-  if (!isStringArray(value.decisions) || !isStringArray(value.open_questions) || !isStringArray(value.keywords))
-    return null;
-  return {
-    overview: value.overview,
-    short_summary: value.short_summary,
-    action_items: value.action_items.map((item) => ({ owner: item.owner, task: item.task, due: item.due })),
-    decisions: value.decisions,
-    open_questions: value.open_questions,
-    keywords: value.keywords
-  };
-}
-var CALL_FAILURE_KINDS, PROVIDER_FAILURE_KINDS, TRANSIENT_KINDS, SUMMARY_SCHEMA, PROBE_SCHEMA, PROBE_PROMPT = 'This is a connectivity check. Return the JSON object {"ok": true}.';
-var init_schema2 = __esm(() => {
-  CALL_FAILURE_KINDS = ["output_invalid", "structured_output_exhausted", "prompt_too_long", "timeout"];
-  PROVIDER_FAILURE_KINDS = [
-    "auth",
-    "quota",
-    "plan_unsupported",
-    "rate_limited",
-    "overloaded",
-    "cli_error",
-    "schema_rejected",
-    "model_unavailable",
-    "not_installed",
-    "unknown"
-  ];
-  TRANSIENT_KINDS = ["rate_limited", "overloaded", "unknown"];
-  SUMMARY_SCHEMA = {
-    type: "object",
-    properties: {
-      overview: { type: "string" },
-      short_summary: { type: "string" },
-      action_items: {
-        type: "array",
-        items: {
-          type: "object",
-          properties: {
-            owner: { type: "string" },
-            task: { type: "string" },
-            due: { type: ["string", "null"] }
-          },
-          required: ["owner", "task", "due"],
-          additionalProperties: false
-        }
-      },
-      decisions: { type: "array", items: { type: "string" } },
-      open_questions: { type: "array", items: { type: "string" } },
-      keywords: { type: "array", items: { type: "string" } }
-    },
-    required: ["overview", "short_summary", "action_items", "decisions", "open_questions", "keywords"],
-    additionalProperties: false
-  };
-  PROBE_SCHEMA = {
-    type: "object",
-    properties: { ok: { type: "boolean" } },
-    required: ["ok"],
-    additionalProperties: false
-  };
 });
 
 // src/store/notes.ts
@@ -41225,7 +42881,7 @@ var init_notes = __esm(() => {
   init_shared();
   init_prompt();
   init_speakers();
-  init_schema2();
+  init_schema();
   PROVIDER_PAUSES = new Set(PROVIDER_FAILURE_KINDS.filter((kind) => kind !== "unknown"));
 });
 
@@ -41260,11 +42916,18 @@ class Store {
   outboxTimer = null;
   wakeTimer = null;
   stopped = false;
+  removalIds = new Set;
   constructor(o) {
     this.o = o;
     this.outbox = new Outbox({
       callsDir: o.callsDir,
-      db: () => this.db(),
+      db: () => {
+        const db = this.db();
+        if (db && takeRemovalRecoveryHint(this.o.callsDir))
+          this.finishRemovals(db);
+        return db;
+      },
+      removalReserved: (id) => this.removalIds.has(id),
       stillCurrent: () => this.fileChange() === null,
       onDbError: (error) => void this.revalidate(error),
       log: o.log,
@@ -41284,6 +42947,16 @@ class Store {
   db() {
     this.revalidate();
     return this.database;
+  }
+  finishRemovals(db) {
+    this.removalIds = finishPendingRemovals(this.o.callsDir, this.o.log, deletionStore(db));
+  }
+  runOutbox() {
+    const db = this.db();
+    if (db === null)
+      return;
+    this.finishRemovals(db);
+    this.outbox.run();
   }
   fileChange() {
     const known = this.identity;
@@ -41330,7 +43003,7 @@ class Store {
       return;
     this.wakeTimer = setTimeout(() => {
       this.wakeTimer = null;
-      this.outbox.run();
+      this.runOutbox();
     }, 0);
   }
   busy() {
@@ -41344,6 +43017,8 @@ class Store {
     const status = { state: this.current.state };
     if (this.current.error !== undefined)
       status.error = this.current.error;
+    else if (deletionProblems(this.o.callsDir).length)
+      status.error = deletionProblems(this.o.callsDir).join("; ");
     else if (counts.lastError !== undefined)
       status.error = `ingest retrying: ${counts.lastError}`;
     if (counts.pending > 0)
@@ -41367,14 +43042,20 @@ class Store {
     const busyTimeoutMs = Math.max(1, Math.round(this.o.busyTimeoutMs ?? STORE_BUSY_TIMEOUT_MS));
     try {
       const db = this.o.open ? this.o.open(this.o.dbPath, this.o.log) : openAndMigrate(this.o.dbPath, this.o.log, busyTimeoutMs);
-      db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+      try {
+        db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+        this.finishRemovals(db);
+      } catch (error) {
+        db.close();
+        throw error;
+      }
       this.database = db;
       this.identity = this.fileIdentity();
       this.current = { state: "ok" };
       if (this.attempts > 0)
         this.o.log(`database open at ${this.o.dbPath} after ${this.attempts} failed attempt(s)`);
       this.attempts = 0;
-      this.outboxTimer = setInterval(() => void this.outbox.run(), this.o.outboxEveryMs ?? OUTBOX_EVERY_MS);
+      this.outboxTimer = setInterval(() => this.runOutbox(), this.o.outboxEveryMs ?? OUTBOX_EVERY_MS);
       this.outbox.run();
     } catch (error) {
       this.attempts++;
@@ -41428,6 +43109,8 @@ function startStore(ctx, opts = {}) {
 var OPEN_RETRY_MS, OUTBOX_EVERY_MS = 15000, STORE_BUSY_TIMEOUT_MS = 1000, MOVED_CODES;
 var init_store = __esm(() => {
   init_db();
+  init_remove();
+  init_removal_store();
   init_wire_contract();
   init_outbox();
   init_notes();
@@ -41446,6 +43129,159 @@ function hiddenCalls(db) {
     return null;
   }
 }
+
+// src/daemon/group-summaries.ts
+import { mkdirSync as mkdirSync12 } from "fs";
+import { basename as basename9, join as join24 } from "path";
+function authorizeFinishedGroupNotes(root, dir, rt, hidden, now) {
+  const meeting = meetingSummary(root, basename9(dir), rt, hidden);
+  if (!meeting?.guard || !groupHasTranscript(meeting) || meeting.startedAt < Date.parse(backlogCutoff(new Date(now))))
+    return;
+  if (!readGroupNotesInput(root, meeting, rt)?.transcript?.turns.length)
+    return;
+  markAutomaticGroupNotes(join24(root, meeting.id), groupNotesFor(root, meeting, rt));
+}
+function groupPersistenceRetries(ctx) {
+  const file = join24(ctx.paths.stateDir, "group-notes-retry.json");
+  const stored = readJson(file);
+  const deadlines = new Map(Object.entries(stored ?? {}).filter(([, until]) => Number.isFinite(until)));
+  const key2 = (state) => `${state.membership}:${state.hash}:${state.revision}`;
+  return {
+    deadline: (state) => deadlines.get(key2(state)),
+    defer(state, now, error) {
+      ctx.log(`ai: could not write whole-meeting notes: ${String(error)}`);
+      const cutoff = Date.parse(backlogCutoff(new Date(now)));
+      for (const [id, until] of deadlines)
+        if (until < cutoff)
+          deadlines.delete(id);
+      deadlines.set(key2(state), now + SUMMARY_BACKOFF_MS[0]);
+      try {
+        mkdirSync12(ctx.paths.stateDir, { recursive: true, mode: 448 });
+        writeJsonAtomic2(file, Object.fromEntries(deadlines));
+      } catch (writeError) {
+        ctx.log(`ai: could not persist the whole-meeting notes retry time: ${String(writeError)}`);
+      }
+    }
+  };
+}
+function meetingSummaryJobs(ctx, db, now, retries = groupPersistenceRetries(ctx)) {
+  const root = ctx.recorderPaths.callsDir ?? ctx.paths.recordingsDir;
+  const runtime = () => ctx.recorder.runtime?.() ?? {
+    current: null,
+    queued: [],
+    selfName: ctx.config().selfName,
+    mergeGapMinutes: ctx.config().mergeGapMinutes
+  };
+  const hidden = () => hiddenCalls(db);
+  const passStarted = now().getTime();
+  const recordings = new Map;
+  const jobs = [];
+  const rt = runtime();
+  for (const meeting of listCalls(root, Infinity, rt, hidden)) {
+    for (const id of meeting.parts ?? [meeting.id]) {
+      const dbId = dbIdOf(join24(root, id));
+      if (dbId)
+        recordings.set(dbId, meeting.startedAt);
+    }
+    if (!meeting.guard || !groupHasTranscript(meeting))
+      continue;
+    const dir = join24(root, meeting.id);
+    const initial = groupNotesFor(root, meeting, rt);
+    const deadline = retries.deadline(initial);
+    if (!groupDue(initial, passStarted) || (deadline ?? 0) > passStarted || !groupNotesEligible(meeting, initial, passStarted))
+      continue;
+    const detail = readGroupNotesInput(root, meeting, rt);
+    if (!detail?.transcript?.turns.length)
+      continue;
+    const t = detail.transcript;
+    const current = () => {
+      const rt2 = runtime();
+      const latest = listCalls(root, Infinity, rt2, hidden).find((summary) => summary.guard?.digest === initial.membership);
+      if (!latest || !groupHasTranscript(latest))
+        return null;
+      const state = groupNotesFor(root, latest, rt2);
+      return state.hash === initial.hash && state.revision === initial.revision ? { dir: join24(root, latest.id), state } : null;
+    };
+    const persist = (target, state) => {
+      try {
+        writeGroupNotes(target, state);
+        return true;
+      } catch (error) {
+        retries.defer(state, now().getTime(), error);
+        return false;
+      }
+    };
+    if (deadline !== undefined && !persist(dir, initial))
+      continue;
+    const turns = t.turns.map((turn3) => ({
+      speaker_id: turn3.speakerId,
+      speaker_name: turn3.speakerName,
+      text: turn3.text,
+      start_time: turn3.startTime,
+      end_time: turn3.endTime,
+      kind: chatKind(turn3.via)
+    }));
+    const work = {
+      meta: { title: t.title, meetingDate: t.meetingDate, gaps: t.gaps },
+      names: [...new Set([...detail.summary.participants, ...t.speakers.map((speaker) => speaker.name)])],
+      turns,
+      attempts: initial.attempts,
+      errorKind: initial.errorKind,
+      callId: meeting.id,
+      current: () => current() !== null,
+      save(notes, model, at) {
+        const latest = current();
+        if (!latest)
+          return false;
+        return persist(latest.dir, {
+          ...latest.state,
+          state: "ready",
+          notes,
+          attempts: 0,
+          model,
+          at,
+          requestedMembership: undefined,
+          nextAt: undefined,
+          errorKind: undefined,
+          error: undefined
+        });
+      },
+      fail(record2) {
+        const latest = current();
+        if (!latest)
+          return;
+        const { state } = latest;
+        const attempts = state.attempts + (record2.charge ? 1 : 0);
+        const delay = record2.charge ? SUMMARY_BACKOFF_MS[Math.min(attempts, SUMMARY_BACKOFF_MS.length) - 1] : record2.deferMs;
+        persist(latest.dir, {
+          ...state,
+          attempts,
+          nextAt: delay === undefined ? state.nextAt : record2.now.getTime() + delay,
+          state: attempts >= MAX_SUMMARY_ATTEMPTS ? "failed" : state.state,
+          errorKind: record2.kind,
+          error: record2.message.slice(0, 1000)
+        });
+      }
+    };
+    jobs.push({ id: meeting.id, startedAt: meeting.startedAt, retryingAfterWrite: deadline !== undefined, load: () => {
+      const latest = current();
+      return latest && groupDue(latest.state, now().getTime()) ? work : null;
+    } });
+  }
+  return {
+    jobs,
+    recordingTime(id, meetingTime) {
+      return recordings.get(id) ?? (Date.parse(meetingTime ?? "") || 0);
+    }
+  };
+}
+var init_group_summaries = __esm(() => {
+  init_queries();
+  init_calls();
+  init_files();
+  init_group_notes();
+  init_summarize();
+});
 
 // src/embed/http.ts
 function retryAfterMs(header) {
@@ -41714,10 +43550,10 @@ var init_embed = __esm(() => {
 });
 
 // src/embed/breaker.ts
-import { mkdirSync as mkdirSync11, readFileSync as readFileSync12, renameSync as renameSync9, writeFileSync as writeFileSync4 } from "fs";
-import { dirname as dirname10, join as join20 } from "path";
+import { mkdirSync as mkdirSync13, readFileSync as readFileSync12, renameSync as renameSync10, writeFileSync as writeFileSync5 } from "fs";
+import { dirname as dirname11, join as join25 } from "path";
 function embedStatusFile(stateDir) {
-  return join20(stateDir, "embed-status.json");
+  return join25(stateDir, "embed-status.json");
 }
 function loadEmbedBreaker(file) {
   try {
@@ -41730,11 +43566,11 @@ function loadEmbedBreaker(file) {
   }
 }
 function saveEmbedBreaker(file, state) {
-  mkdirSync11(dirname10(file), { recursive: true, mode: 448 });
+  mkdirSync13(dirname11(file), { recursive: true, mode: 448 });
   const temp = `${file}.${process.pid}.tmp`;
-  writeFileSync4(temp, `${JSON.stringify(state, null, 2)}
+  writeFileSync5(temp, `${JSON.stringify(state, null, 2)}
 `, { mode: 384 });
-  renameSync9(temp, file);
+  renameSync10(temp, file);
 }
 function embedStateFor(state, fingerprint2) {
   return state.fingerprint === fingerprint2 ? state : { ...FRESH_EMBED_STATE, fingerprint: fingerprint2 };
@@ -42048,8 +43884,8 @@ var init_indexer = __esm(() => {
 });
 
 // src/llm/process.ts
-import { mkdirSync as mkdirSync12, readFileSync as readFileSync13, renameSync as renameSync10, rmSync as rmSync10, writeFileSync as writeFileSync5 } from "fs";
-import { basename as basename8, join as join21 } from "path";
+import { mkdirSync as mkdirSync14, readFileSync as readFileSync13, renameSync as renameSync11, rmSync as rmSync14, writeFileSync as writeFileSync6 } from "fs";
+import { basename as basename10, join as join26 } from "path";
 function sleep(ms) {
   return new Promise((resolve2) => setTimeout(resolve2, ms));
 }
@@ -42097,22 +43933,22 @@ function collect(stream) {
   };
 }
 function ownCommandName() {
-  return basename8(process.execPath) || "bun";
+  return basename10(process.execPath) || "bun";
 }
 function writeChildRecord(workDir, record2) {
   try {
-    mkdirSync12(workDir, { recursive: true, mode: 448 });
-    const temp = join21(workDir, `.${CHILD_FILE}.${process.pid}.tmp`);
-    writeFileSync5(temp, `${JSON.stringify(record2)}
+    mkdirSync14(workDir, { recursive: true, mode: 448 });
+    const temp = join26(workDir, `.${CHILD_FILE}.${process.pid}.tmp`);
+    writeFileSync6(temp, `${JSON.stringify(record2)}
 `, { mode: 384 });
-    renameSync10(temp, join21(workDir, CHILD_FILE));
+    renameSync11(temp, join26(workDir, CHILD_FILE));
   } catch {}
 }
 function clearChildRecord(workDir, pid) {
   try {
-    const current = JSON.parse(readFileSync13(join21(workDir, CHILD_FILE), "utf8"));
+    const current = JSON.parse(readFileSync13(join26(workDir, CHILD_FILE), "utf8"));
     if (current.pid === pid)
-      rmSync10(join21(workDir, CHILD_FILE), { force: true });
+      rmSync14(join26(workDir, CHILD_FILE), { force: true });
   } catch {}
 }
 async function killActiveChildren(graceMs = KILL_GRACE_MS) {
@@ -42183,14 +44019,14 @@ function ownerRunning(record2, deps) {
   return typeof record2.ownerCmd !== "string" || record2.ownerCmd === "" || seen.command.includes(record2.ownerCmd);
 }
 async function reapStaleChild(workDir, deps = defaultReapDeps) {
-  const file = join21(workDir, CHILD_FILE);
+  const file = join26(workDir, CHILD_FILE);
   let record2;
   try {
     record2 = JSON.parse(readFileSync13(file, "utf8"));
   } catch {
     return "none";
   }
-  const clear = () => rmSync10(file, { force: true });
+  const clear = () => rmSync14(file, { force: true });
   if (!Number.isInteger(record2.pid) || record2.pid <= 1 || record2.pid === process.pid) {
     clear();
     return "gone";
@@ -42202,7 +44038,7 @@ async function reapStaleChild(workDir, deps = defaultReapDeps) {
     clear();
     return "gone";
   }
-  if (seen.pgid !== record2.pgid || !seen.command.includes(basename8(record2.cmd))) {
+  if (seen.pgid !== record2.pgid || !seen.command.includes(basename10(record2.cmd))) {
     clear();
     return "foreign";
   }
@@ -42219,7 +44055,7 @@ var active, KILL_GRACE_MS = 5000, DRAIN_MS = 3000, MAX_CAPTURE, CHILD_FILE = "ch
   let proc;
   try {
     if (spec.cwd)
-      mkdirSync12(spec.cwd, { recursive: true, mode: 448 });
+      mkdirSync14(spec.cwd, { recursive: true, mode: 448 });
     proc = Bun.spawn([spec.cmd, ...spec.args], {
       cwd: spec.cwd,
       env: spec.env,
@@ -42541,7 +44377,7 @@ function zonedTimeToEpoch(year, month, day, hour, minute, zone) {
 }
 var AUTH_BUSY, AUTH, PLAN_UNSUPPORTED, QUOTA, QUOTA_FIRST, RATE2, PROMPT_TOO_LONG, MODEL2, SCHEMA, STRUCTURED, CLI, TRANSIENT, MONTHS, UNIT, DURATION, DURATION_PART;
 var init_classify = __esm(() => {
-  init_schema2();
+  init_schema();
   AUTH_BUSY = /another claude code process is refreshing|try again in a minute/i;
   AUTH = /not logged in|please run \/login|run `?codex login`?|missing bearer|chatgpt account id not available|failed to authenticate|oauth (session|token) (expired|revoked)|token revoked|login expired|could not be refreshed|token refresh not possible|re-?authori[sz]ation required|sign in again|refresh_token_failed|invalid (api key|auth token|x-api-key)|authentication_error|\b401\b|\b403\b|unauthori[sz]ed|forbidden|request not allowed|unlock-keychain/i;
   PLAN_UNSUPPORTED = /usage_not_included|upgrade to (plus|pro)|requires usage credits|to use codex with your chatgpt plan|credit balance is too low|not included in your plan|insufficient_quota/i;
@@ -42613,6 +44449,26 @@ function paidModelProblem(model, allowPaidModels) {
 }
 function claudeFallbackModel(model) {
   return /sonnet/i.test(model) ? null : "sonnet";
+}
+async function runWithModelFallback(options) {
+  const { key: key2, primary, fallback, beforeAttempt, deferred, run } = options;
+  const remembered = fallback !== undefined && deferred?.key === key2;
+  if (!remembered) {
+    beforeAttempt?.();
+    const result = await run(primary);
+    if (result.ok || fallback === undefined || result.kind !== "model_unavailable" && !(options.fallbackOnOverload && result.kind === "overloaded"))
+      return result;
+  }
+  try {
+    beforeAttempt?.();
+  } catch (error) {
+    if (deferred)
+      deferred.key = key2;
+    throw error;
+  }
+  if (deferred?.key === key2)
+    delete deferred.key;
+  return run(fallback);
 }
 var PAID_ALIASES;
 var init_models = __esm(() => {
@@ -42701,6 +44557,7 @@ function envelopeUsage(env, measuredMs) {
 class ClaudeCliProvider {
   opts;
   deps;
+  managesAttempts = true;
   name = "claude";
   constructor(opts, deps = defaultCliDeps()) {
     this.opts = opts;
@@ -42769,7 +44626,7 @@ ${dry.stderr}`;
     }
     return { ok: true, version, identity: auth === null ? null : claudeIdentity(auth) };
   }
-  async call(prompt, schema, model, effort, timeoutMs, callId2) {
+  async call(prompt, schema, model, effort, timeoutMs, callId2, internalFallback = true) {
     const fallback = claudeFallbackModel(model);
     const args = [
       "-p",
@@ -42777,7 +44634,7 @@ ${dry.stderr}`;
       "json",
       "--model",
       model,
-      ...fallback ? ["--fallback-model", fallback] : [],
+      ...internalFallback && fallback ? ["--fallback-model", fallback] : [],
       "--effort",
       effort,
       "--safe-mode",
@@ -42834,29 +44691,37 @@ ${r.code === 0 ? "" : r.stdout}`.trim();
       return checked.failure;
     const effort = req.effort ?? this.opts.effort;
     const timeoutMs = adaptiveTimeoutMs(req.transcriptChars, this.opts.timeoutMs);
-    let res = await this.call(req.prompt, SUMMARY_SCHEMA, this.opts.model, effort, timeoutMs, req.callId ?? null);
-    const fallback = claudeFallbackModel(this.opts.model);
-    if (!res.ok && res.kind === "model_unavailable" && fallback !== null) {
-      res = await this.call(req.prompt, SUMMARY_SCHEMA, fallback, effort, timeoutMs, req.callId ?? null);
-    }
-    if (!res.ok)
-      return res;
-    const summary = decodeSummary(res.value);
-    if (summary === null)
-      return summaryFailure("claude returned output that does not match the summary schema", "output_invalid");
-    return { ok: true, summary, model: res.model, usage: res.usage };
+    const ask = async (model) => {
+      const res = await this.call(req.prompt, SUMMARY_SCHEMA, model, effort, timeoutMs, req.callId ?? null, !req.beforeAttempt);
+      if (!res.ok)
+        return res;
+      const summary = decodeSummary(res.value);
+      if (summary === null)
+        return summaryFailure("claude returned output that does not match the summary schema", "output_invalid");
+      return { ok: true, summary, model: res.model, usage: res.usage };
+    };
+    return runWithModelFallback({
+      key: JSON.stringify([this.configKey, checked.version, checked.identity]),
+      primary: this.opts.model,
+      fallback: claudeFallbackModel(this.opts.model) ?? undefined,
+      beforeAttempt: req.beforeAttempt,
+      deferred: this.deps.deferredFallback,
+      fallbackOnOverload: !!req.beforeAttempt,
+      run: ask
+    });
   }
-  async probe() {
+  async probe(beforeAttempt) {
     const checked = await this.check();
     if (!checked.ok)
       return checked.failure;
-    const res = await this.call(PROBE_PROMPT, PROBE_SCHEMA, this.opts.model, "low", PROBE_TIMEOUT_MS, null);
+    beforeAttempt?.();
+    const res = await this.call(PROBE_PROMPT, PROBE_SCHEMA, this.opts.model, "low", PROBE_TIMEOUT_MS, null, !beforeAttempt);
     return res.ok ? { ok: true } : res;
   }
 }
 var CLAUDE_REQUIRED_FLAGS, CHECK_TIMEOUT_MS = 15000, PROBE_TIMEOUT_MS = 120000, sharedFeatures;
 var init_claude_cli = __esm(() => {
-  init_schema2();
+  init_schema();
   init_classify();
   init_env();
   init_models();
@@ -42866,8 +44731,8 @@ var init_claude_cli = __esm(() => {
 });
 
 // src/llm/codex-cli.ts
-import { mkdirSync as mkdirSync13, readFileSync as readFileSync14, rmSync as rmSync11, writeFileSync as writeFileSync6 } from "fs";
-import { join as join22 } from "path";
+import { mkdirSync as mkdirSync15, readFileSync as readFileSync14, rmSync as rmSync15, writeFileSync as writeFileSync7 } from "fs";
+import { join as join27 } from "path";
 function parseCodexEvents(stdout) {
   const events = { usage: null, turnFailed: null, lastError: null, lastMessage: null, unexpectedItems: [] };
   for (const line of stdout.split(`
@@ -42918,6 +44783,7 @@ function structuredOf(message) {
 class CodexCliProvider {
   opts;
   deps;
+  managesAttempts = true;
   name = "codex";
   constructor(opts, deps = defaultCliDeps()) {
     this.opts = opts;
@@ -42971,12 +44837,12 @@ ${status.stderr}`.trim();
     return { ok: true, version, identity };
   }
   async call(prompt, schema, model, effort, timeoutMs, callId2) {
-    const dir = join22(this.opts.workDir, `codex-${process.pid}-${Date.now()}-${runSequence++}`);
+    const dir = join27(this.opts.workDir, `codex-${process.pid}-${Date.now()}-${runSequence++}`);
     try {
-      mkdirSync13(dir, { recursive: true, mode: 448 });
-      const schemaFile = join22(dir, "schema.json");
-      const lastFile = join22(dir, "last.json");
-      writeFileSync6(schemaFile, JSON.stringify(schema), { mode: 384 });
+      mkdirSync15(dir, { recursive: true, mode: 448 });
+      const schemaFile = join27(dir, "schema.json");
+      const lastFile = join27(dir, "last.json");
+      writeFileSync7(schemaFile, JSON.stringify(schema), { mode: 384 });
       const args = [
         "exec",
         "--ephemeral",
@@ -42997,7 +44863,7 @@ ${status.stderr}`.trim();
         `model_reasoning_effort=${JSON.stringify(effort)}`,
         "-c",
         `model_instructions_file=${JSON.stringify(this.opts.systemPromptFile)}`,
-        ...CODEX_CONFIG.flatMap((entry) => ["-c", entry]),
+        ...CODEX_CONFIG.flatMap((entry2) => ["-c", entry2]),
         "-"
       ];
       const r = await this.deps.run({
@@ -43054,7 +44920,7 @@ ${r.stderr}`, now) ?? { kind: "unknown" };
       }
       return { ok: true, value, model: model ?? "codex", usage };
     } finally {
-      rmSync11(dir, { recursive: true, force: true });
+      rmSync15(dir, { recursive: true, force: true });
     }
   }
   async run(req) {
@@ -43063,31 +44929,40 @@ ${r.stderr}`, now) ?? { kind: "unknown" };
       return checked.failure;
     const effort = req.effort ?? this.opts.effort;
     const timeoutMs = adaptiveTimeoutMs(req.transcriptChars, this.opts.timeoutMs);
-    let res = await this.call(req.prompt, SUMMARY_SCHEMA, this.opts.model, effort, timeoutMs, req.callId ?? null);
-    if (!res.ok && res.kind === "model_unavailable" && this.opts.model !== null) {
-      res = await this.call(req.prompt, SUMMARY_SCHEMA, null, effort, timeoutMs, req.callId ?? null);
-    }
-    if (!res.ok)
-      return res;
-    const summary = decodeSummary(res.value);
-    if (summary === null)
-      return summaryFailure("codex returned output that does not match the summary schema", "output_invalid");
-    return { ok: true, summary, model: res.model, usage: res.usage };
+    const ask = async (model) => {
+      const res = await this.call(req.prompt, SUMMARY_SCHEMA, model, effort, timeoutMs, req.callId ?? null);
+      if (!res.ok)
+        return res;
+      const summary = decodeSummary(res.value);
+      if (summary === null)
+        return summaryFailure("codex returned output that does not match the summary schema", "output_invalid");
+      return { ok: true, summary, model: res.model, usage: res.usage };
+    };
+    return runWithModelFallback({
+      key: JSON.stringify([this.configKey, checked.version, checked.identity]),
+      primary: this.opts.model,
+      fallback: this.opts.model === null ? undefined : null,
+      beforeAttempt: req.beforeAttempt,
+      deferred: this.deps.deferredFallback,
+      run: ask
+    });
   }
-  async probe() {
+  async probe(beforeAttempt) {
     const checked = await this.check();
     if (!checked.ok)
       return checked.failure;
+    beforeAttempt?.();
     const res = await this.call(PROBE_PROMPT, PROBE_SCHEMA, this.opts.model, "low", PROBE_TIMEOUT_MS2, null);
     return res.ok ? { ok: true } : res;
   }
 }
 var CODEX_REQUIRED_FLAGS, CODEX_CONFIG, CHECK_TIMEOUT_MS2 = 15000, PROBE_TIMEOUT_MS2 = 120000, ALLOWED_ITEMS, runSequence = 0;
 var init_codex_cli = __esm(() => {
-  init_schema2();
+  init_schema();
   init_classify();
   init_claude_cli();
   init_env();
+  init_models();
   CODEX_REQUIRED_FLAGS = ["--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--output-schema", "--output-last-message", "--json", "--sandbox", "--color"];
   CODEX_CONFIG = [
     'web_search="disabled"',
@@ -43226,6 +45101,7 @@ class OpenAiJsonTransport {
 class OpenAiSummarizer {
   opts;
   now;
+  managesAttempts = true;
   name = "openai";
   transport;
   constructor(opts, fetchFn = fetch, now = () => new Date) {
@@ -43241,6 +45117,7 @@ class OpenAiSummarizer {
   }
   async run(req) {
     const request = typeof req === "string" ? { prompt: req, transcriptChars: req.length } : req;
+    request.beforeAttempt?.();
     const timeoutMs = this.opts.timeoutMs ?? adaptiveTimeoutMs(request.transcriptChars);
     const started = this.now().getTime();
     const result = await this.transport.request(request.prompt, "summary", SUMMARY_SCHEMA, decodeSummary, timeoutMs);
@@ -43253,14 +45130,15 @@ class OpenAiSummarizer {
       usage: { provider: "openai", model: result.model, ...result.usage, durationMs: this.now().getTime() - started }
     };
   }
-  async probe() {
+  async probe(beforeAttempt) {
+    beforeAttempt?.();
     const decode = (value) => isRecord2(value) && typeof value.ok === "boolean" ? value : null;
     const result = await this.transport.request(PROBE_PROMPT, "probe", PROBE_SCHEMA, decode, 60000);
     return result.ok ? { ok: true } : result;
   }
 }
 var init_openai2 = __esm(() => {
-  init_schema2();
+  init_schema();
   init_classify();
 });
 
@@ -43326,6 +45204,7 @@ async function resolveProvider(cfg, deps) {
 class ResolvingSummarizer {
   cfg;
   deps;
+  managesAttempts = true;
   resolution = null;
   constructor(cfg, deps) {
     this.cfg = cfg;
@@ -43345,426 +45224,10 @@ class ResolvingSummarizer {
 var NO_AI_FOUND = "Neither Claude Code nor Codex is installed: install one, run it in a terminal and log in";
 var init_select = __esm(() => {
   init_paths();
-  init_schema2();
+  init_schema();
   init_claude_cli();
   init_codex_cli();
   init_openai2();
-});
-
-// src/summarize/input.ts
-function zoneOrLocal(zone) {
-  if (zone) {
-    try {
-      new Intl.DateTimeFormat("en-US", { timeZone: zone });
-      return zone;
-    } catch {}
-  }
-  return Intl.DateTimeFormat().resolvedOptions().timeZone;
-}
-function formatMeetingDate(meetingDate, timeZone) {
-  const text = (meetingDate ?? "").trim();
-  if (!text)
-    return "(unknown)";
-  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.exec(text);
-  if (dateOnly) {
-    const [y, m, d] = text.split("-").map(Number);
-    const weekday = WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
-    return `${text} (${weekday})`;
-  }
-  const at = Date.parse(text);
-  if (!Number.isFinite(at))
-    return text.slice(0, 10) || "(unknown)";
-  const zone = zoneOrLocal(timeZone);
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: zone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    weekday: "long"
-  }).formatToParts(new Date(at));
-  const get = (type) => parts.find((p) => p.type === type)?.value ?? "";
-  return `${get("year")}-${get("month")}-${get("day")} (${get("weekday")}), ${get("hour")}:${get("minute")}, time zone ${zone}`;
-}
-function clock(seconds) {
-  const s = Math.max(0, Math.round(seconds));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor(s % 3600 / 60);
-  const sec = s % 60;
-  const mmss = `${String(m).padStart(h > 0 ? 2 : 1, "0")}:${String(sec).padStart(2, "0")}`;
-  return h > 0 ? `${h}:${mmss}` : mmss;
-}
-function describeGaps(gaps) {
-  let list = gaps;
-  if (typeof gaps === "string") {
-    try {
-      list = JSON.parse(gaps);
-    } catch {
-      return null;
-    }
-  }
-  if (!Array.isArray(list))
-    return null;
-  const spans2 = list.map((g) => typeof g === "object" && g !== null ? g : null).map((g) => {
-    const start = Number(g?.startTime ?? g?.start);
-    const end = Number(g?.endTime ?? g?.end);
-    return Number.isFinite(start) && Number.isFinite(end) && end > start ? `${clock(start)}-${clock(end)}` : null;
-  }).filter((s) => s !== null);
-  return spans2.length ? [...new Set(spans2)].join(", ") : null;
-}
-function buildSummaryInput(template, meta, participants, turns, opts = {}) {
-  const people = participants.filter((n) => !isPlaceholderSpeaker(n) && !isPresentationSpeaker(n));
-  const voices = participants.filter((n) => isPlaceholderSpeaker(n));
-  const names = people.length ? people.map((n) => `- ${n}`).join(`
-`) : "- (unknown)";
-  const voiceNote = voices.length ? `
-UNIDENTIFIED VOICES: ${voices.join(", ")}. These transcript labels stand for voices the recorder could not name; they are not names, and the people behind them are unknown. Summarize what they said, but never make one an owner (a task only such a voice took on is "${UNASSIGNED_OWNER}") and do not guess which participant a voice is.
-` : "";
-  const presentationNote = participants.some((n) => isPresentationSpeaker(n)) ? `
-PRESENTATION: "${PRESENTATION_SPEAKER}" in the transcript is audio shared to the call (a video or a recording playing), not a participant. Summarize what it said as what was presented, never as someone's own words, and never make it an owner.
-` : "";
-  const chatNote = turns.some((t) => chatKind(t.kind) !== null) ? `
-CHAT: lines marked "(chat)" or "(private chat)" were typed into the meeting's chat panel, not spoken. A link or a note pasted there is part of what that participant said: summarize it with the rest, and keep a link exactly as written.
-` : "";
-  const body = turns.map((t) => turnLine(t.speaker_name, t.kind, t.text)).join(`
-`);
-  const gaps = describeGaps(meta.gaps ?? null);
-  const gapNote = gaps ? `
-GAPS: parts of the call could not be transcribed (${gaps}, minutes:seconds from the start); do not guess what was said then.
-` : "";
-  let text = `${template}
-
-MEETING DATE: ${formatMeetingDate(meta.meetingDate, opts.timeZone)}
-TITLE: ${meta.title ?? "(untitled)"}
-
-PARTICIPANTS:
-${names}
-${voiceNote}${presentationNote}${chatNote}${gapNote}
-TRANSCRIPT:
-${body}
-`;
-  if (opts.outputLanguage) {
-    const language = languageName(opts.outputLanguage);
-    text += `
-OUTPUT LANGUAGE: write every field in ${language}, whatever language the transcript is in. Keep names exactly as in PARTICIPANTS and the owner "${UNASSIGNED_OWNER}" untranslated. Return only the JSON object; do not call tools.
-`;
-    if (opts.languageRetry)
-      text += `IMPORTANT: the previous answer was not written in ${language}. Write the overview, short_summary, tasks, decisions, open questions and keywords in ${language}.
-`;
-  }
-  return text;
-}
-var WEEKDAYS;
-var init_input = __esm(() => {
-  init_prompt();
-  init_speakers();
-  WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-});
-
-// src/summarize/validate.ts
-function languageCode(language) {
-  const l = language.trim().toLowerCase();
-  if (l.startsWith("ru") || l === "russian")
-    return "ru";
-  if (l.startsWith("en") || l === "english")
-    return "en";
-  return null;
-}
-function scriptShare(text, code) {
-  let own = 0;
-  let total = 0;
-  for (const ch of text) {
-    const cyr = SCRIPTS.ru.test(ch);
-    const lat = !cyr && SCRIPTS.en.test(ch);
-    if (!cyr && !lat)
-      continue;
-    total++;
-    if (code === "ru" && cyr || code === "en" && lat)
-      own++;
-  }
-  return total < MIN_LETTERS ? null : own / total;
-}
-function nameLike(word) {
-  return /[\p{Lu}\p{N}]/u.test(word) || /[-_./+#]/.test(word);
-}
-function scriptOf(word) {
-  if (SCRIPTS.ru.test(word))
-    return "ru";
-  return SCRIPTS.en.test(word) ? "en" : null;
-}
-function sourceFilter(transcript, extra) {
-  const ru = scriptShare(transcript, "ru");
-  const held = ru === null ? null : ru >= HELD_IN_SCRIPT ? "ru" : "en";
-  const exact = new Set;
-  const folded = new Set;
-  for (const word of [transcript, ...extra].join(`
-`).match(WORD) ?? []) {
-    for (const part of [word, ...word.split(INNER).filter(Boolean)]) {
-      exact.add(part);
-      folded.add(part.toLowerCase());
-    }
-  }
-  const known = (word, fold2) => {
-    const set = fold2 ? folded : exact;
-    const key2 = (w) => fold2 ? w.toLowerCase() : w;
-    if (set.has(key2(word)))
-      return true;
-    const parts = word.split(INNER).filter(Boolean);
-    return parts.length > 1 && parts.every((part) => set.has(key2(part)));
-  };
-  return (word) => {
-    const script = scriptOf(word);
-    if (script === null)
-      return false;
-    if (held !== null && script !== held)
-      return known(word, true);
-    return nameLike(word) && known(word, false);
-  };
-}
-function prose(text, names, excused) {
-  let out = text;
-  for (const name of names)
-    if (name.trim())
-      out = out.split(name).join(" ");
-  return out.replace(WORD, (word) => excused(word) ? " " : word);
-}
-function languageShare(summary, opts) {
-  const code = languageCode(opts.outputLanguage);
-  if (code !== "ru" && code !== "en")
-    return null;
-  const excused = opts.source !== undefined || summary.keywords.length > 0 ? sourceFilter(opts.source?.transcript ?? "", [opts.source?.title ?? "", ...summary.keywords]) : () => false;
-  const measure = (text) => scriptShare(prose(text, opts.participants, excused), code);
-  return { short: measure(summary.short_summary), whole: measure(`${summary.overview}
-${summary.short_summary}`) };
-}
-function isRealDate(text) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(text))
-    return false;
-  const [y, m, d] = text.split("-").map(Number);
-  const date = new Date(Date.UTC(y, m - 1, d));
-  return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
-}
-function saneDue(due, meetingDate) {
-  if (due === null)
-    return null;
-  const text = due.trim();
-  if (!isRealDate(text))
-    return null;
-  const at = Date.parse(`${text}T00:00:00Z`);
-  const meeting = meetingDate ? Date.parse(meetingDate) : Number.NaN;
-  if (Number.isFinite(meeting))
-    return at >= meeting - 366 * DAY && at <= meeting + 3 * 366 * DAY ? text : null;
-  const year = Number(text.slice(0, 4));
-  return year >= 2000 && year <= 2100 ? text : null;
-}
-function validateSummary(summary, opts) {
-  const fixes = [];
-  const byKey2 = new Map(opts.participants.filter((name) => !isPlaceholderSpeaker(name.trim()) && !isPresentationSpeaker(name.trim())).map((name) => [name.trim().toLowerCase(), name]));
-  const actionItems = summary.action_items.map((item) => {
-    const owner = item.owner.trim();
-    let fixedOwner = owner === "" ? UNASSIGNED_OWNER : owner;
-    if (fixedOwner.toLowerCase() === UNASSIGNED_OWNER)
-      fixedOwner = UNASSIGNED_OWNER;
-    else if (isPlaceholderSpeaker(fixedOwner)) {
-      fixes.push(`owner "${owner}" is an unidentified voice, not a person`);
-      fixedOwner = UNASSIGNED_OWNER;
-    } else if (isPresentationSpeaker(fixedOwner)) {
-      fixes.push(`owner "${owner}" is the presentation, not a person`);
-      fixedOwner = UNASSIGNED_OWNER;
-    } else if (opts.participants.length > 0) {
-      const known = byKey2.get(fixedOwner.toLowerCase());
-      if (known === undefined) {
-        fixes.push(`owner "${owner}" is not a participant`);
-        fixedOwner = UNASSIGNED_OWNER;
-      } else
-        fixedOwner = known;
-    }
-    const due = saneDue(item.due, opts.meetingDate);
-    if (item.due !== null && due === null)
-      fixes.push(`due "${item.due}" is not a usable date`);
-    return { owner: fixedOwner, task: item.task.trim(), due };
-  }).filter((item) => item.task !== "");
-  const fixed = { ...summary, action_items: actionItems };
-  if (summary.overview.trim() === "") {
-    return { ok: false, reason: "empty", message: "the summary has an empty overview", summary: fixed, fixes };
-  }
-  const shares = languageShare(summary, opts);
-  const share = shares === null ? null : shares.short ?? shares.whole;
-  if (share !== null && share < SCRIPT_SHARE_MIN) {
-    return {
-      ok: false,
-      reason: "language",
-      summary: fixed,
-      fixes,
-      message: `the summary is not in the output language (${languageCode(opts.outputLanguage)}: ${Math.round(share * 100)}% of its letters)`
-    };
-  }
-  return { ok: true, summary: fixed, fixes };
-}
-var SCRIPT_SHARE_MIN = 0.5, MIN_LETTERS = 20, HELD_IN_SCRIPT = 0.5, SCRIPTS, WORD, INNER, DAY = 86400000;
-var init_validate = __esm(() => {
-  init_prompt();
-  init_speakers();
-  SCRIPTS = { ru: /\p{Script=Cyrillic}/u, en: /\p{Script=Latin}/u };
-  WORD = /[\p{L}\p{N}]+(?:[-_./+#'][\p{L}\p{N}]+)*[+#]*/gu;
-  INNER = /[-_./+#']+/u;
-});
-
-// src/summarize/index.ts
-function backlogCutoff(now) {
-  return new Date(now.getTime() - BACKLOG_DAYS * 86400000).toISOString();
-}
-function wordCount2(turns) {
-  let n = 0;
-  for (const t of turns)
-    n += t.text.split(/\s+/u).filter(Boolean).length;
-  return n;
-}
-function stubSummary(turns) {
-  const bullets2 = turns.filter((t) => t.text.trim() !== "").map((t) => `- **${speakerLabel(t.speaker_name, t.kind)}**: ${oneLine(t.text.trim())}`);
-  return {
-    overview: bullets2.join(`
-`) || "- (nothing was said)",
-    short_summary: "",
-    action_items: [],
-    decisions: [],
-    open_questions: [],
-    keywords: []
-  };
-}
-function hiddenNow(db, callId2) {
-  const row = db.query("SELECT coalesce(hidden, 0) AS hidden FROM calls WHERE id = ?").get(callId2);
-  return row === null || row.hidden !== 0;
-}
-async function summarizeCall(db, callId2, template, deps, byId) {
-  const row = getCall(db, callId2);
-  if (!row || !byId && (row.hidden ?? 0) !== 0)
-    return { kind: "discarded" };
-  const turns = groupIntoTurns(getTranscript(db, callId2));
-  const names = getSpeakerNames(db, callId2);
-  const hash = row.transcript_hash;
-  const saveOpts = { transcriptHash: hash, visibleOnly: !byId };
-  if (wordCount2(turns) < (deps.stubWords ?? STUB_MAX_WORDS)) {
-    const saved2 = saveSummary(db, callId2, stubSummary(turns), STUB_MODEL, deps.now().toISOString(), {
-      ...saveOpts,
-      usage: { provider: "local", model: STUB_MODEL }
-    });
-    return saved2 ? { kind: "stub" } : { kind: "discarded" };
-  }
-  const runsLeft = () => deps.runsLeft ? deps.runsLeft() : Number.POSITIVE_INFINITY;
-  if (runsLeft() <= 0)
-    return { kind: "budget" };
-  const hidden = () => !byId && hiddenNow(db, callId2);
-  const effort = row.summary_error_kind === "timeout" && (row.summary_attempts ?? 0) >= 2 ? "low" : undefined;
-  const meta = { title: row.title, meetingDate: row.meeting_date, gaps: row.gaps };
-  const promptOpts = { outputLanguage: deps.outputLanguage, timeZone: deps.timeZone };
-  const transcriptChars = turns.reduce((n, t) => n + t.text.length, 0);
-  const ask = async (languageRetry) => {
-    deps.onRun?.();
-    const prompt = buildSummaryInput(template, meta, names, turns, { ...promptOpts, languageRetry });
-    return deps.summarizer.run({ prompt, transcriptChars, callId: callId2, ...effort ? { effort } : {} });
-  };
-  if (hidden())
-    return { kind: "discarded" };
-  const first = await ask(false);
-  if (!first.ok)
-    return { kind: "failed", failure: first, hash };
-  deps.onSuccess?.();
-  const check = (summary) => validateSummary(summary, {
-    outputLanguage: deps.outputLanguage ?? "",
-    participants: names,
-    meetingDate: row.meeting_date,
-    source: { transcript: turns.map((t) => t.text).join(`
-`), title: row.title }
-  });
-  let result = first;
-  let validation = check(first.summary);
-  let warning;
-  if (!validation.ok && validation.reason === "language") {
-    if (hidden())
-      return { kind: "discarded" };
-    deps.log?.(`summarize ${callId2}: ${validation.message}; asking once more`);
-    const second = runsLeft() > 0 ? await ask(true) : null;
-    if (second?.ok) {
-      deps.onSuccess?.();
-      const again = check(second.summary);
-      if (again.ok || again.reason === "language") {
-        result = second;
-        validation = again;
-      }
-    }
-    if (!validation.ok && validation.reason === "language")
-      warning = "language";
-  }
-  if (!validation.ok && validation.reason === "empty") {
-    return { kind: "failed", failure: summaryFailure(validation.message, "output_invalid"), hash };
-  }
-  for (const fix of validation.fixes)
-    deps.log?.(`summarize ${callId2}: ${fix}`);
-  const usage = { ...result.usage ?? {}, ...result.usage?.model === undefined ? { model: result.model } : {}, ...warning ? { warning } : {} };
-  const saved = saveSummary(db, callId2, validation.summary, result.model, deps.now().toISOString(), { ...saveOpts, usage });
-  return saved ? { kind: "ok" } : { kind: "discarded" };
-}
-async function summarize(db, opts, deps) {
-  const byId = Boolean(opts.callId);
-  if (opts.callId)
-    resetSummaryAttempts(db, opts.callId);
-  const ids = getPendingCalls(db, { callId: opts.callId, force: opts.force, limit: opts.limit, now: deps.now(), since: opts.since ?? null });
-  const report = { total: ids.length, ok: 0, failed: 0, stubbed: 0, discarded: 0, errors: [] };
-  if (ids.length === 0)
-    return report;
-  const template = deps.loadPrompt();
-  const maxInARow = Math.max(1, deps.maxCallFailuresInARow ?? MAX_CALL_FAILURES_IN_A_ROW);
-  let inARow = 0;
-  for (const id of ids) {
-    if (deps.shouldStop?.()) {
-      report.stopped = { reason: "stopping" };
-      break;
-    }
-    deps.onCall?.();
-    const outcome = await summarizeCall(db, id, template, deps, byId);
-    if (outcome.kind === "ok") {
-      report.ok++;
-      inARow = 0;
-    } else if (outcome.kind === "stub") {
-      report.ok++;
-      report.stubbed++;
-    } else if (outcome.kind === "discarded")
-      report.discarded++;
-    else if (outcome.kind === "budget") {
-      report.stopped = { reason: "budget" };
-      break;
-    } else {
-      const f = outcome.failure;
-      report.failed++;
-      report.errors.push({ callId: id, error: f.message, kind: f.kind, scope: f.scope });
-      const now = deps.now();
-      const record2 = { kind: f.kind, message: f.message, now, transcriptHash: outcome.hash };
-      if (f.scope === "call" && (deps.evidence?.() ?? true)) {
-        recordSummaryFailure(db, id, { ...record2, charge: true });
-        if (++inARow < maxInARow)
-          continue;
-        deps.onStop?.(f);
-        report.stopped = { reason: "provider", failure: f, callFailuresInARow: inARow };
-        break;
-      }
-      recordSummaryFailure(db, id, f.scope === "call" ? { ...record2, charge: false, deferMs: UNPROVEN_DEFER_MS } : { ...record2, charge: false });
-      deps.onStop?.(f);
-      report.stopped = { reason: "provider", failure: f };
-      break;
-    }
-  }
-  return report;
-}
-var BACKLOG_DAYS = 7, STUB_MAX_WORDS = 60, STUB_MODEL = "local-stub", UNPROVEN_DEFER_MS, MAX_CALL_FAILURES_IN_A_ROW = 2;
-var init_summarize = __esm(() => {
-  init_queries();
-  init_input();
-  init_schema2();
-  init_validate();
-  UNPROVEN_DEFER_MS = 60 * 60000;
 });
 
 // src/install/lock.ts
@@ -43885,13 +45348,13 @@ var init_lock = __esm(() => {
 });
 
 // src/summarize/ai-lock.ts
-import { mkdirSync as mkdirSync14, readFileSync as readFileSync15, rmSync as rmSync12, statSync as statSync12, writeFileSync as writeFileSync7 } from "fs";
-import { join as join23 } from "path";
+import { mkdirSync as mkdirSync16, readFileSync as readFileSync15, rmSync as rmSync16, statSync as statSync12, writeFileSync as writeFileSync8 } from "fs";
+import { join as join28 } from "path";
 function fsLockDeps(log2 = () => {}, now = () => new Date) {
   return {
     mkdir(path) {
       try {
-        mkdirSync14(path, { mode: 448 });
+        mkdirSync16(path, { mode: 448 });
         return true;
       } catch (error) {
         if (error.code === "EEXIST")
@@ -43901,16 +45364,16 @@ function fsLockDeps(log2 = () => {}, now = () => new Date) {
     },
     readOwner(path) {
       try {
-        return parseOwner2(readFileSync15(join23(path, OWNER_FILE2), "utf8"));
+        return parseOwner2(readFileSync15(join28(path, OWNER_FILE2), "utf8"));
       } catch {
         return null;
       }
     },
     writeOwner(path, owner) {
-      writeFileSync7(join23(path, OWNER_FILE2), formatOwner(owner), { mode: 384 });
+      writeFileSync8(join28(path, OWNER_FILE2), formatOwner(owner), { mode: 384 });
     },
     remove(path) {
-      rmSync12(path, { recursive: true, force: true });
+      rmSync16(path, { recursive: true, force: true });
     },
     mtimeMs(path) {
       try {
@@ -43928,7 +45391,7 @@ function fsLockDeps(log2 = () => {}, now = () => new Date) {
       }
     },
     touch(path) {
-      writeFileSync7(path, `${now().toISOString()}
+      writeFileSync8(path, `${now().toISOString()}
 `, { mode: 384 });
     },
     now,
@@ -43937,9 +45400,9 @@ function fsLockDeps(log2 = () => {}, now = () => new Date) {
   };
 }
 function acquireAiLock(locksDir, deps = fsLockDeps()) {
-  mkdirSync14(locksDir, { recursive: true, mode: 448 });
-  const path = join23(locksDir, AI_LOCK_NAME);
-  const heartbeat = join23(path, HEARTBEAT_FILE);
+  mkdirSync16(locksDir, { recursive: true, mode: 448 });
+  const path = join28(locksDir, AI_LOCK_NAME);
+  const heartbeat = join28(path, HEARTBEAT_FILE);
   const held = deps.readOwner(path);
   if (held !== null && held.pid !== deps.pid && deps.alive(held.pid)) {
     const beat = deps.mtimeMs(heartbeat);
@@ -43963,10 +45426,10 @@ var init_ai_lock = __esm(() => {
 });
 
 // src/summarize/breaker.ts
-import { mkdirSync as mkdirSync15, readFileSync as readFileSync16, renameSync as renameSync11, writeFileSync as writeFileSync8 } from "fs";
-import { dirname as dirname11, join as join24 } from "path";
+import { mkdirSync as mkdirSync17, readFileSync as readFileSync16, renameSync as renameSync12, writeFileSync as writeFileSync9 } from "fs";
+import { dirname as dirname12, join as join29 } from "path";
 function llmStatusFile(stateDir) {
-  return join24(stateDir, "llm-status.json");
+  return join29(stateDir, "llm-status.json");
 }
 function loadAiBreaker(file) {
   try {
@@ -43979,11 +45442,11 @@ function loadAiBreaker(file) {
   }
 }
 function saveAiBreaker(file, state) {
-  mkdirSync15(dirname11(file), { recursive: true, mode: 448 });
+  mkdirSync17(dirname12(file), { recursive: true, mode: 448 });
   const temp = `${file}.${process.pid}.tmp`;
-  writeFileSync8(temp, `${JSON.stringify(state, null, 2)}
+  writeFileSync9(temp, `${JSON.stringify(state, null, 2)}
 `, { mode: 384 });
-  renameSync11(temp, file);
+  renameSync12(temp, file);
 }
 function checkFingerprint(configKey, version) {
   return [configKey, version ?? ""].join("|");
@@ -44084,7 +45547,7 @@ function aiStatus(state, now, extra = {}) {
 }
 var FRESH_AI_STATE, MINUTE = 60000, HOUR, AUTH_PROBE_MS, QUOTA_DEFAULT_MS, CONFIG_ERROR_MS, TRANSIENT_BACKOFF_MS, MAX_RESET_MS;
 var init_breaker2 = __esm(() => {
-  init_schema2();
+  init_schema();
   FRESH_AI_STATE = {
     version: 1,
     fingerprint: null,
@@ -44127,8 +45590,10 @@ function defaultDeps(ctx) {
 }
 function createAiWorker(ctx, over = {}) {
   const deps = { ...defaultDeps(ctx), ...over };
+  deps.providerDeps = { ...deps.providerDeps, deferredFallback: {} };
   const llmFile = llmStatusFile(ctx.paths.stateDir);
   const embedFile = embedStatusFile(ctx.paths.stateDir);
+  const groupRetries = groupPersistenceRetries(ctx);
   let running = null;
   let again = false;
   let stopping = false;
@@ -44136,6 +45601,7 @@ function createAiWorker(ctx, over = {}) {
   let interval = null;
   let pollTimer = null;
   let backlog = 0;
+  let autoOffReason;
   const stopSignal = new AbortController;
   let listeningOn = null;
   const listen = () => {
@@ -44168,12 +45634,24 @@ function createAiWorker(ctx, over = {}) {
   async function summariesPhase(db, cfg, lock) {
     const now = deps.now();
     const cutoff = backlogCutoff(now);
-    if (getPendingCalls(db, { now, since: cutoff, limit: 1 }).length === 0) {
+    const groups = meetingSummaryJobs(ctx, db, deps.now, groupRetries);
+    const jobs = [...groups.jobs];
+    for (const id of getPendingCalls(db, { now, since: cutoff, limit: -1 })) {
+      const row = getCall(db, id);
+      jobs.push({
+        ...recordingSummaryJob(db, id),
+        startedAt: groups.recordingTime(id, row?.meeting_date ?? row?.synced_at ?? null),
+        retryingAfterWrite: false
+      });
+    }
+    if (jobs.length === 0) {
       backlog = countBacklog(db, cutoff, now);
       return { ok: 0, failed: 0, stubbed: 0, total: 0 };
     }
     let st = loadAiBreaker(llmFile);
     const resolution = await deps.resolve(cfg, deps.providerDeps);
+    if (cfg.llmProvider === "auto")
+      autoOffReason = resolution.kind === "off" ? resolution.reason : null;
     if (resolution.kind !== "ok") {
       st = { ...st, provider: resolution.provider, identity: null, off: resolution.kind === "off" ? resolution.reason : null, check: resolution.kind === "error" ? { kind: "cli_error", message: resolution.reason } : null };
       save(st);
@@ -44194,8 +45672,24 @@ function createAiWorker(ctx, over = {}) {
       save(st);
       return { skipped: `paused: ${st.kind}` };
     }
+    const runsLeft = () => cfg.aiMaxSummariesPerHour - runsInLastHour(st, deps.now().getTime());
+    const reserve = () => {
+      if (runsLeft() <= 0)
+        throw new SummaryBudgetExhausted;
+      st = noteRun(st, deps.now().getTime());
+      save(st);
+    };
     if (g === "probe") {
-      const probe = await provider.probe();
+      let probe;
+      try {
+        if (!provider.managesAttempts)
+          reserve();
+        probe = await provider.probe(reserve);
+      } catch (error) {
+        if (error instanceof SummaryBudgetExhausted)
+          return { skipped: "budget" };
+        throw error;
+      }
       if (stopping)
         return { skipped: "stopping" };
       if (!probe.ok) {
@@ -44207,18 +45701,16 @@ function createAiWorker(ctx, over = {}) {
       log2(`${provider.name} works again`);
     }
     save(st);
-    const report = await summarize(db, { since: cutoff }, {
+    jobs.sort((a, b) => Number(a.retryingAfterWrite) - Number(b.retryingAfterWrite) || b.startedAt - a.startedAt);
+    const report = await summarizeJobs(jobs, {
       summarizer: provider,
       now: deps.now,
       loadPrompt: () => deps.loadPrompt(cfg),
       outputLanguage: cfg.outputLanguage,
       timeZone: deps.timeZone,
       evidence: () => hasEvidence(st),
-      runsLeft: () => cfg.aiMaxSummariesPerHour - runsInLastHour(st, deps.now().getTime()),
-      onRun: () => {
-        st = noteRun(st, deps.now().getTime());
-        save(st);
-      },
+      runsLeft,
+      onRun: reserve,
       onSuccess: () => {
         st = success(st, deps.now().getTime());
         save(st);
@@ -44340,10 +45832,32 @@ function createAiWorker(ctx, over = {}) {
   function status() {
     const st = loadAiBreaker(llmFile);
     const cfg = ctx.config();
-    if (st.provider === null) {
-      return cfg.llmProvider === "none" ? { ai: { provider: "none", state: "off", message: "AI notes are off (llm_provider is none)" } } : { ai: { provider: cfg.llmProvider, state: "ok" } };
+    const off = groupNotesOffReason();
+    if (off !== null)
+      return { ai: { provider: cfg.llmProvider, state: "off", message: off } };
+    if (st.provider === null || st.off !== null) {
+      return { ai: { provider: cfg.llmProvider, state: "ok" } };
     }
     return { ai: aiStatus(st, deps.now().getTime(), { backlog }) };
+  }
+  function groupNotesOffReason() {
+    const cfg = ctx.config();
+    if (cfg.llmProvider === "none")
+      return "AI notes are off (llm_provider is none)";
+    if (cfg.llmProvider !== "auto")
+      return null;
+    if (autoOffReason !== undefined)
+      return autoOffReason;
+    const state = loadAiBreaker(llmFile);
+    return state.provider === "auto" ? state.off : null;
+  }
+  async function checkGroupNotesOff() {
+    const cfg = ctx.config();
+    if (cfg.llmProvider !== "auto")
+      return groupNotesOffReason();
+    const resolution = await deps.resolve(cfg, deps.providerDeps);
+    autoOffReason = resolution.kind === "off" ? resolution.reason : null;
+    return autoOffReason;
   }
   function searchStatusPart() {
     const cfg = ctx.config();
@@ -44389,6 +45903,8 @@ function createAiWorker(ctx, over = {}) {
     runPass,
     busy: () => running !== null,
     status,
+    groupNotesOffReason,
+    checkGroupNotesOff,
     searchStatus: searchStatusPart,
     async resume() {
       save(resume(loadAiBreaker(llmFile)));
@@ -44427,6 +45943,9 @@ function aiWorkerBusy() {
 async function launchAiWorker(ctx, over = {}) {
   const worker = createAiWorker(ctx, over);
   current = worker;
+  ctx.wakeGroupNotes = () => worker.wake();
+  ctx.groupNotesOffReason = () => worker.groupNotesOffReason();
+  ctx.checkGroupNotesOff = () => worker.checkGroupNotesOff();
   ctx.addStatus(() => {
     const parts = { ...worker.status() };
     try {
@@ -44456,21 +45975,22 @@ var init_ai_worker = __esm(() => {
   init_ai_lock();
   init_breaker2();
   init_wire_contract();
+  init_group_summaries();
   PASS_INTERVAL_MS = 5 * 60000;
 });
 
 // src/daemon/logger.ts
-import { appendFileSync as appendFileSync2, fstatSync, mkdirSync as mkdirSync16, renameSync as renameSync12, rmSync as rmSync13, statSync as statSync13 } from "fs";
-import { dirname as dirname12, join as join25 } from "path";
+import { appendFileSync as appendFileSync2, fstatSync, mkdirSync as mkdirSync18, renameSync as renameSync13, rmSync as rmSync17, statSync as statSync13 } from "fs";
+import { dirname as dirname13, join as join30 } from "path";
 function rotateLog(file, keep2 = KEPT_LOGS) {
-  rmSync13(`${file}.${keep2}`, { force: true });
+  rmSync17(`${file}.${keep2}`, { force: true });
   for (let i = keep2 - 1;i >= 1; i--) {
     try {
-      renameSync12(`${file}.${i}`, `${file}.${i + 1}`);
+      renameSync13(`${file}.${i}`, `${file}.${i + 1}`);
     } catch {}
   }
   try {
-    renameSync12(file, `${file}.1`);
+    renameSync13(file, `${file}.1`);
   } catch {}
 }
 function createLogger(o) {
@@ -44484,7 +46004,7 @@ function createLogger(o) {
     o.echo?.(text.trimEnd());
     try {
       if (!ready) {
-        mkdirSync16(dirname12(o.file), { recursive: true, mode: 448 });
+        mkdirSync18(dirname13(o.file), { recursive: true, mode: 448 });
         ready = true;
       }
       let size = 0;
@@ -44507,7 +46027,7 @@ function stdoutEcho(stdoutIsFile = () => fstatSync(1).isFile()) {
   return file ? undefined : (line) => console.log(line);
 }
 function daemonLogger(logsDir, echo) {
-  return createLogger({ file: join25(logsDir, LOG_FILE), echo });
+  return createLogger({ file: join30(logsDir, LOG_FILE), echo });
 }
 var LOG_FILE = "daemon.log", MAX_LOG_BYTES, KEPT_LOGS = 3;
 var init_logger = __esm(() => {
@@ -44623,15 +46143,15 @@ var init_git = __esm(() => {
 });
 
 // src/install/idle.ts
-import { readdirSync as readdirSync11, statSync as statSync14 } from "fs";
-import { join as join26 } from "path";
+import { readdirSync as readdirSync12, statSync as statSync14 } from "fs";
+import { join as join31 } from "path";
 function newestMtime(dir) {
   let newest = 0;
   try {
     newest = statSync14(dir).mtimeMs;
-    for (const name of readdirSync11(dir)) {
+    for (const name of readdirSync12(dir)) {
       try {
-        newest = Math.max(newest, statSync14(join26(dir, name)).mtimeMs);
+        newest = Math.max(newest, statSync14(join31(dir, name)).mtimeMs);
       } catch {}
     }
   } catch {
@@ -44643,18 +46163,18 @@ function recorderActivity(recordingsDir, nowMs, windowMs = IDLE_WINDOW_MS) {
   const activity = { recording: [], open: [] };
   let names = [];
   try {
-    names = readdirSync11(recordingsDir);
+    names = readdirSync12(recordingsDir);
   } catch {
     return activity;
   }
   for (const name of names) {
     if (name.startsWith("."))
       continue;
-    const dir = join26(recordingsDir, name);
+    const dir = join31(recordingsDir, name);
     try {
       if (!statSync14(dir).isDirectory())
         continue;
-      statSync14(join26(dir, "done.json"));
+      statSync14(join31(dir, "done.json"));
       continue;
     } catch {}
     activity.open.push(name);
@@ -44686,13 +46206,13 @@ var init_idle = __esm(() => {
 });
 
 // src/install/locks.ts
-import { mkdirSync as mkdirSync17, readFileSync as readFileSync18, rmSync as rmSync14, statSync as statSync15, writeFileSync as writeFileSync9 } from "fs";
-import { join as join27 } from "path";
+import { mkdirSync as mkdirSync19, readFileSync as readFileSync18, rmSync as rmSync18, statSync as statSync15, writeFileSync as writeFileSync10 } from "fs";
+import { join as join32 } from "path";
 function fsLockDeps2(log2 = () => {}) {
   return {
     mkdir: (path) => {
       try {
-        mkdirSync17(path, { mode: 448 });
+        mkdirSync19(path, { mode: 448 });
         return true;
       } catch (error) {
         if (error.code === "EEXIST")
@@ -44702,13 +46222,13 @@ function fsLockDeps2(log2 = () => {}) {
     },
     readOwner: (path) => {
       try {
-        return parseOwner2(readFileSync18(join27(path, OWNER_FILE2), "utf8"));
+        return parseOwner2(readFileSync18(join32(path, OWNER_FILE2), "utf8"));
       } catch {
         return null;
       }
     },
-    writeOwner: (path, owner) => writeFileSync9(join27(path, OWNER_FILE2), formatOwner(owner), { mode: 384 }),
-    remove: (path) => rmSync14(path, { recursive: true, force: true }),
+    writeOwner: (path, owner) => writeFileSync10(join32(path, OWNER_FILE2), formatOwner(owner), { mode: 384 }),
+    remove: (path) => rmSync18(path, { recursive: true, force: true }),
     mtimeMs: (path) => {
       try {
         return statSync15(path).mtimeMs;
@@ -44730,8 +46250,8 @@ function fsLockDeps2(log2 = () => {}) {
   };
 }
 async function withLock(locksDir, name, kind, fn, log2) {
-  mkdirSync17(locksDir, { recursive: true, mode: 448 });
-  const lock = acquireLock(join27(locksDir, `${name}.lock`), kind, fsLockDeps2(log2));
+  mkdirSync19(locksDir, { recursive: true, mode: 448 });
+  const lock = acquireLock(join32(locksDir, `${name}.lock`), kind, fsLockDeps2(log2));
   if (!lock.ok)
     throw new LockBusyError(lock.owner, name);
   try {
@@ -44805,7 +46325,7 @@ var DEFAULT_TIMEOUT_MS2 = 60000, runProcess = async (cmd, opts = {}) => {
 
 // src/platform/service.ts
 import { readFileSync as readFileSync19 } from "fs";
-import { join as join28 } from "path";
+import { join as join33 } from "path";
 function defaultServiceKind(platform) {
   if (platform === "darwin")
     return "launchd";
@@ -44814,10 +46334,10 @@ function defaultServiceKind(platform) {
   return "none";
 }
 function launchdPlistPath(home) {
-  return join28(home, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
+  return join33(home, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
 }
 function systemdUnitPath(home, xdgConfigHome) {
-  return join28(xdgConfigHome && xdgConfigHome.startsWith("/") ? xdgConfigHome : join28(home, ".config"), "systemd", "user", SYSTEMD_UNIT);
+  return join33(xdgConfigHome && xdgConfigHome.startsWith("/") ? xdgConfigHome : join33(home, ".config"), "systemd", "user", SYSTEMD_UNIT);
 }
 function unitPath(kind, home) {
   if (kind === "launchd")
@@ -45169,7 +46689,7 @@ var init_service2 = __esm(() => {
 });
 
 // src/install/update-state.ts
-import { join as join29 } from "path";
+import { join as join34 } from "path";
 function readUpdateState(stateDir) {
   const value = readJsonFile(updateFile(stateDir));
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -45241,7 +46761,7 @@ function writeActivation(stateDir, record2) {
 function isPendingActivation(record2) {
   return record2 !== null && !record2.confirmedAt && !record2.revertedAt;
 }
-var updateFile = (stateDir) => join29(stateDir, "update.json"), activationFile = (stateDir) => join29(stateDir, "activation.json"), LEGACY_ROLLBACK;
+var updateFile = (stateDir) => join34(stateDir, "update.json"), activationFile = (stateDir) => join34(stateDir, "activation.json"), LEGACY_ROLLBACK;
 var init_update_state = __esm(() => {
   init_fsutil();
   init_release_info();
@@ -45250,7 +46770,7 @@ var init_update_state = __esm(() => {
 
 // src/install/reconcile.ts
 import { readFileSync as readFileSync20 } from "fs";
-import { join as join30 } from "path";
+import { join as join35 } from "path";
 function readText(path) {
   try {
     return readFileSync20(path, "utf8");
@@ -45259,7 +46779,7 @@ function readText(path) {
   }
 }
 function expectedUnit(kind, paths) {
-  return renderUnit(kind, { dataRoot: paths.dataRoot, bun: paths.runtimeBun, bootJs: paths.bootJs, serviceLog: join30(paths.logsDir, "service.out") });
+  return renderUnit(kind, { dataRoot: paths.dataRoot, bun: paths.runtimeBun, bootJs: paths.bootJs, serviceLog: join35(paths.logsDir, "service.out") });
 }
 function expectedShim(paths) {
   return renderShim(paths.runtimeBun, paths.bootJs);
@@ -45272,7 +46792,7 @@ function reconcileInstall(i) {
     const buildId = buildIdFor(i.release.version, i.secret, i.port);
     try {
       fillExtension({
-        templateDir: join30(i.releaseDir, "extension"),
+        templateDir: join35(i.releaseDir, "extension"),
         outDir: i.extensionDir,
         token: i.secret,
         linkSecret: linkSecret(i.secret),
@@ -45317,8 +46837,8 @@ function reconcileInstall(i) {
       }
     }
     const patch = {};
-    const activation = readActivation(i.paths.stateDir);
-    const confirming = isPendingActivation(activation) && activation.to === i.release.version;
+    const activation2 = readActivation(i.paths.stateDir);
+    const confirming = isPendingActivation(activation2) && activation2.to === i.release.version;
     if (!confirming && i.install.version !== i.release.version)
       Object.assign(patch, { version: i.release.version, previousVersion: i.install.version });
     if (i.install.port !== i.port)
@@ -45341,7 +46861,7 @@ var init_reconcile = __esm(() => {
 });
 
 // src/platform/detect.ts
-import { join as join31, normalize as normalize4 } from "path";
+import { join as join36, normalize as normalize4 } from "path";
 function bunTarget(host) {
   const arm = host.arch === "arm64" || host.arch === "aarch64";
   if (host.os === "darwin") {
@@ -45393,7 +46913,7 @@ async function confinedChromium(deps) {
   return null;
 }
 function visibleExtensionDir(home) {
-  return join31(home, "meet-assistant-extension");
+  return join36(home, "meet-assistant-extension");
 }
 function protectedMacPath(path, home) {
   const normal = normalize4(path);
@@ -45403,18 +46923,18 @@ function protectedMacPath(path, home) {
     ["Downloads"],
     ["Library", "Mobile Documents"],
     ["Library", "CloudStorage"]
-  ].map((parts) => join31(home, ...parts));
+  ].map((parts) => join36(home, ...parts));
   const hit = protectedDirs.find((dir) => normal === dir || normal.startsWith(`${dir}/`));
   return hit === undefined ? null : `${path} is inside ${hit}, which macOS protects: a background service cannot read it reliably. Choose a folder elsewhere.`;
 }
 var init_detect = () => {};
 
 // src/install/runtime.ts
-import { createHash as createHash8 } from "crypto";
-import { chmodSync as chmodSync4, existsSync as existsSync16, mkdirSync as mkdirSync18, readdirSync as readdirSync12, renameSync as renameSync13, rmSync as rmSync15, writeFileSync as writeFileSync10 } from "fs";
-import { isAbsolute as isAbsolute5, join as join32, normalize as normalize5 } from "path";
+import { createHash as createHash11 } from "crypto";
+import { chmodSync as chmodSync4, existsSync as existsSync18, mkdirSync as mkdirSync20, readdirSync as readdirSync13, renameSync as renameSync14, rmSync as rmSync19, writeFileSync as writeFileSync11 } from "fs";
+import { isAbsolute as isAbsolute5, join as join37, normalize as normalize5 } from "path";
 function privateBunTarget(version) {
-  return join32(`bun-${version}`, "bin", "bun");
+  return join37(`bun-${version}`, "bin", "bun");
 }
 function bunOverride(env) {
   const value = env.MEET_ASSISTANT_BUN?.trim();
@@ -45454,11 +46974,11 @@ async function download(deps, url) {
   return new Uint8Array(await response.arrayBuffer());
 }
 function findBinary(dir) {
-  for (const entry of readdirSync12(dir, { withFileTypes: true })) {
-    const path = join32(dir, entry.name);
-    if (entry.isFile() && entry.name === "bun")
+  for (const entry2 of readdirSync13(dir, { withFileTypes: true })) {
+    const path = join37(dir, entry2.name);
+    if (entry2.isFile() && entry2.name === "bun")
       return path;
-    if (entry.isDirectory()) {
+    if (entry2.isDirectory()) {
       const found = findBinary(path);
       if (found !== null)
         return found;
@@ -45471,16 +46991,16 @@ async function reportsVersion(run, bun, version) {
   return result.code === 0 && firstLine2(result.stdout) === version;
 }
 async function installPinnedBun(deps, version, target) {
-  const finalDir = join32(deps.runtimeDir, `bun-${version}`);
-  const binary = join32(deps.runtimeDir, privateBunTarget(version));
-  if (existsSync16(binary) && await reportsVersion(deps.run, binary, version))
+  const finalDir = join37(deps.runtimeDir, `bun-${version}`);
+  const binary = join37(deps.runtimeDir, privateBunTarget(version));
+  if (existsSync18(binary) && await reportsVersion(deps.run, binary, version))
     return binary;
   const log2 = deps.log ?? (() => {});
   const base = deps.releases ?? BUN_RELEASES;
   const asset = `bun-${target}.zip`;
   const partial = `${finalDir}.partial`;
-  rmSync15(partial, { recursive: true, force: true });
-  mkdirSync18(join32(partial, "unpacked"), { recursive: true, mode: 448 });
+  rmSync19(partial, { recursive: true, force: true });
+  mkdirSync20(join37(partial, "unpacked"), { recursive: true, mode: 448 });
   try {
     log2(`downloading Bun ${version} (${target})`);
     const [zip, sums] = await Promise.all([
@@ -45490,54 +47010,54 @@ async function installPinnedBun(deps, version, target) {
     const expected = expectedSha256(new TextDecoder().decode(sums), asset);
     if (expected === null)
       throw new Error(`SHASUMS256.txt of Bun ${version} does not list ${asset}`);
-    const actual = createHash8("sha256").update(zip).digest("hex");
+    const actual = createHash11("sha256").update(zip).digest("hex");
     if (actual !== expected)
       throw new Error(`${asset}: checksum mismatch (expected ${expected}, got ${actual})`);
-    const zipPath = join32(partial, asset);
-    writeFileSync10(zipPath, zip, { mode: 384 });
-    await (deps.extract ?? ((z, d) => defaultExtract(deps.run, z, d)))(zipPath, join32(partial, "unpacked"));
-    const found = findBinary(join32(partial, "unpacked"));
+    const zipPath = join37(partial, asset);
+    writeFileSync11(zipPath, zip, { mode: 384 });
+    await (deps.extract ?? ((z, d) => defaultExtract(deps.run, z, d)))(zipPath, join37(partial, "unpacked"));
+    const found = findBinary(join37(partial, "unpacked"));
     if (found === null)
       throw new Error(`${asset} holds no bun binary`);
-    mkdirSync18(join32(partial, "bin"), { recursive: true, mode: 448 });
-    renameSync13(found, join32(partial, "bin", "bun"));
-    rmSync15(join32(partial, "unpacked"), { recursive: true, force: true });
-    rmSync15(zipPath, { force: true });
-    chmodSync4(join32(partial, "bin", "bun"), 493);
-    if (!await reportsVersion(deps.run, join32(partial, "bin", "bun"), version)) {
+    mkdirSync20(join37(partial, "bin"), { recursive: true, mode: 448 });
+    renameSync14(found, join37(partial, "bin", "bun"));
+    rmSync19(join37(partial, "unpacked"), { recursive: true, force: true });
+    rmSync19(zipPath, { force: true });
+    chmodSync4(join37(partial, "bin", "bun"), 493);
+    if (!await reportsVersion(deps.run, join37(partial, "bin", "bun"), version)) {
       throw new Error(`the downloaded Bun does not run here or is not ${version} (target ${target})`);
     }
-    rmSync15(finalDir, { recursive: true, force: true });
-    renameSync13(partial, finalDir);
+    rmSync19(finalDir, { recursive: true, force: true });
+    renameSync14(partial, finalDir);
     log2(`Bun ${version} installed in ${finalDir}`);
     return binary;
   } catch (error) {
-    rmSync15(partial, { recursive: true, force: true });
+    rmSync19(partial, { recursive: true, force: true });
     throw error;
   }
 }
 function runtimeLinkTarget(runtimeDir) {
-  return readLink(join32(runtimeDir, "bun"));
+  return readLink(join37(runtimeDir, "bun"));
 }
 function linkRuntimeBun(runtimeDir, target) {
   if (runtimeLinkTarget(runtimeDir) === target)
     return false;
-  symlinkAtomic(target, join32(runtimeDir, "bun"));
+  symlinkAtomic(target, join37(runtimeDir, "bun"));
   return true;
 }
 function resolveBunTarget(runtimeDir, target) {
-  return isAbsolute5(target) ? target : join32(runtimeDir, target);
+  return isAbsolute5(target) ? target : join37(runtimeDir, target);
 }
 function unusedPrivateBuns(runtimeDir, keepVersions) {
   let entries = [];
   try {
-    entries = readdirSync12(runtimeDir);
+    entries = readdirSync13(runtimeDir);
   } catch {
     return [];
   }
   const linked = privateTargetVersion(runtimeLinkTarget(runtimeDir));
   const keep2 = new Set([...keepVersions, ...linked === null ? [] : [linked]]);
-  return entries.filter((name) => /^bun-\d+\.\d+\.\d+$/.test(name) && !keep2.has(name.slice(4))).map((name) => join32(runtimeDir, name));
+  return entries.filter((name) => /^bun-\d+\.\d+\.\d+$/.test(name) && !keep2.has(name.slice(4))).map((name) => join37(runtimeDir, name));
 }
 function bunForRelease(o) {
   let target = null;
@@ -45557,11 +47077,11 @@ var init_runtime = __esm(() => {
 
 // src/install/snapshot.ts
 import { Database as Database2 } from "bun:sqlite";
-import { existsSync as existsSync17, mkdirSync as mkdirSync19, readdirSync as readdirSync13, rmSync as rmSync16, statfsSync as statfsSync2, statSync as statSync16 } from "fs";
-import { dirname as dirname13, join as join33 } from "path";
+import { existsSync as existsSync19, mkdirSync as mkdirSync21, readdirSync as readdirSync14, rmSync as rmSync20, statfsSync as statfsSync2, statSync as statSync16 } from "fs";
+import { dirname as dirname14, join as join38 } from "path";
 function vacuumInto(source, target) {
-  mkdirSync19(dirname13(target), { recursive: true, mode: 448 });
-  rmSync16(target, { force: true });
+  mkdirSync21(dirname14(target), { recursive: true, mode: 448 });
+  rmSync20(target, { force: true });
   const db = new Database2(source, { readwrite: true, create: false });
   try {
     db.run("PRAGMA busy_timeout = 10000");
@@ -45571,7 +47091,7 @@ function vacuumInto(source, target) {
   }
 }
 function databaseUserVersion(path) {
-  if (!existsSync17(path))
+  if (!existsSync19(path))
     return null;
   try {
     const db = new Database2(path, { readonly: true });
@@ -45586,14 +47106,14 @@ function databaseUserVersion(path) {
   }
 }
 function removeDatabaseFiles(path) {
-  for (const suffix2 of ["", "-wal", "-shm", "-journal"])
-    rmSync16(`${path}${suffix2}`, { force: true });
+  for (const suffix of ["", "-wal", "-shm", "-journal"])
+    rmSync20(`${path}${suffix}`, { force: true });
 }
 function databaseBytes(path) {
   let total = 0;
-  for (const suffix2 of ["", "-wal"]) {
+  for (const suffix of ["", "-wal"]) {
     try {
-      total += statSync16(`${path}${suffix2}`).size;
+      total += statSync16(`${path}${suffix}`).size;
     } catch {}
   }
   return total;
@@ -45601,12 +47121,12 @@ function databaseBytes(path) {
 function pruneSnapshots(backupsDir, keep2 = KEPT_SNAPSHOTS) {
   let names = [];
   try {
-    names = readdirSync13(backupsDir).filter((name) => /^calls-.*\.db$/.test(name));
+    names = readdirSync14(backupsDir).filter((name) => /^calls-.*\.db$/.test(name));
   } catch {
     return [];
   }
-  const byAge = names.map((name) => ({ path: join33(backupsDir, name), mtime: statSync16(join33(backupsDir, name)).mtimeMs })).sort((a, b) => b.mtime - a.mtime);
-  const removed = byAge.slice(keep2).map((entry) => entry.path);
+  const byAge = names.map((name) => ({ path: join38(backupsDir, name), mtime: statSync16(join38(backupsDir, name)).mtimeMs })).sort((a, b) => b.mtime - a.mtime);
+  const removed = byAge.slice(keep2).map((entry2) => entry2.path);
   for (const path of removed)
     removeDatabaseFiles(path);
   return removed;
@@ -45630,7 +47150,7 @@ function snapshotIfSchemaGrows(o) {
     return { ok: false, error: `not enough free disk for a snapshot before the schema upgrade (${Math.round(o.freeBytes / 1e9)} GB free, ${Math.ceil(needed / 1e9)} GB needed)` };
   }
   const stamp = o.now.toISOString().replaceAll(":", "").replace(/\.\d+Z$/, "Z");
-  const snapshot = join33(o.backupsDir, `calls-${o.label}-${stamp}.db`);
+  const snapshot = join38(o.backupsDir, `calls-${o.label}-${stamp}.db`);
   try {
     vacuumInto(o.dbPath, snapshot);
   } catch (error) {
@@ -45647,8 +47167,8 @@ var init_snapshot = __esm(() => {
 });
 
 // src/install/update.ts
-import { existsSync as existsSync18, mkdirSync as mkdirSync20, readdirSync as readdirSync14, renameSync as renameSync14, rmSync as rmSync17 } from "fs";
-import { basename as basename9, join as join34 } from "path";
+import { existsSync as existsSync20, mkdirSync as mkdirSync22, readdirSync as readdirSync15, renameSync as renameSync15, rmSync as rmSync21 } from "fs";
+import { basename as basename11, join as join39 } from "path";
 function gitContext(u) {
   return { run: u.run, gitDir: u.paths.repoGit, env: u.env, token: u.config.updateToken };
 }
@@ -45697,7 +47217,7 @@ async function inspectTag(u, tag, version) {
   return { candidate: { version, tag, commit: sha, taggedAt, release, indexChange: scheme !== null && scheme !== release.indexScheme } };
 }
 async function checkForUpdate(u, opts) {
-  if (!existsSync18(u.paths.repoGit))
+  if (!existsSync20(u.paths.repoGit))
     return { kind: "off", reason: "no release repository: install with ./install.sh from a clone" };
   if (u.install?.channel === "main")
     return { kind: "off", reason: "installed from main: update with ./install.sh --channel main" };
@@ -45712,7 +47232,7 @@ async function checkForUpdate(u, opts) {
     return { kind: "failed", failure: classifyGitError(listed), error: maskCredentials(failure2(listed, "git ls-remote")) };
   }
   const blocked = new Set(opts.allowBlocked ? [] : blockedVersions(readUpdateState(u.paths.stateDir)));
-  const newer = parseRemoteTags(listed.stdout).map(({ tag }) => ({ tag, version: RELEASE_TAG.exec(tag)?.[1] ?? null })).filter((entry) => entry.version !== null).filter((entry) => compareVersions(entry.version, u.currentVersion) > 0 && !blocked.has(entry.version)).sort((a, b) => compareVersions(b.version, a.version));
+  const newer = parseRemoteTags(listed.stdout).map(({ tag }) => ({ tag, version: RELEASE_TAG.exec(tag)?.[1] ?? null })).filter((entry2) => entry2.version !== null).filter((entry2) => compareVersions(entry2.version, u.currentVersion) > 0 && !blocked.has(entry2.version)).sort((a, b) => compareVersions(b.version, a.version));
   if (newer.length === 0)
     return { kind: "up_to_date" };
   const fetched = await git(ctx, [
@@ -45731,8 +47251,8 @@ async function checkForUpdate(u, opts) {
   let waiting = null;
   let manualOnly = null;
   const skipped = [];
-  for (const entry of newer) {
-    const inspected = await inspectTag(u, entry.tag, entry.version);
+  for (const entry2 of newer) {
+    const inspected = await inspectTag(u, entry2.tag, entry2.version);
     if ("skip" in inspected) {
       skipped.push(inspected.skip);
       continue;
@@ -45808,14 +47328,14 @@ function selftestFailure(stdout, stderr, code) {
   return detail === "" ? `exit ${code}` : detail;
 }
 async function prepareRelease(u, candidate, deps) {
-  const dir = join34(u.paths.versionsDir, candidate.version);
+  const dir = join39(u.paths.versionsDir, candidate.version);
   if (isCompleteRelease(dir) && readReleaseInfo(dir)?.version === candidate.version)
     return { ok: true, dir };
   const partial = `${dir}.partial`;
   const tarball = `${partial}.tar`;
-  const dbCopy = join34(u.paths.stateDir, `selftest-${candidate.version}.db`);
-  rmSync17(partial, { recursive: true, force: true });
-  mkdirSync20(partial, { recursive: true, mode: 448 });
+  const dbCopy = join39(u.paths.stateDir, `selftest-${candidate.version}.db`);
+  rmSync21(partial, { recursive: true, force: true });
+  mkdirSync22(partial, { recursive: true, mode: 448 });
   try {
     const ctx = gitContext(u);
     const archived = await git(ctx, ["archive", "--format=tar", "-o", tarball, candidate.tag, "dist"]);
@@ -45824,17 +47344,17 @@ async function prepareRelease(u, candidate, deps) {
     const extracted = await u.run(["tar", "-x", "-f", tarball, "-C", partial, "--strip-components", "1"], { timeoutMs: 120000 });
     if (extracted.code !== 0)
       throw new Error(failure2(extracted, "tar"));
-    rmSync17(tarball, { force: true });
+    rmSync21(tarball, { force: true });
     const release = readReleaseInfo(partial);
-    if (release === null || release.version !== candidate.version || !existsSync18(join34(partial, BUNDLE_FILE))) {
+    if (release === null || release.version !== candidate.version || !existsSync20(join39(partial, BUNDLE_FILE))) {
       throw new Error(`${candidate.tag}: dist/ is not a complete release`);
     }
-    writeJsonAtomic(join34(partial, SOURCE_FILE), { channel: "stable", ref: candidate.tag, commit: candidate.commit }, 420);
+    writeJsonAtomic(join39(partial, SOURCE_FILE), { channel: "stable", ref: candidate.tag, commit: candidate.commit }, 420);
     const bun = await deps.bunFor(release.bun);
     removeDatabaseFiles(dbCopy);
-    const source = u.config.dbPath !== ":memory:" && existsSync18(u.config.dbPath) ? ["--source-db", u.config.dbPath] : [];
+    const source = u.config.dbPath !== ":memory:" && existsSync20(u.config.dbPath) ? ["--source-db", u.config.dbPath] : [];
     const started = Date.now();
-    const selftest = await u.run([bun, join34(partial, BUNDLE_FILE), "__selftest", ...source, "--db", dbCopy, "--data", u.paths.dataRoot], {
+    const selftest = await u.run([bun, join39(partial, BUNDLE_FILE), "__selftest", ...source, "--db", dbCopy, "--data", u.paths.dataRoot], {
       cwd: partial,
       env: {
         PATH: u.env.PATH,
@@ -45849,12 +47369,12 @@ async function prepareRelease(u, candidate, deps) {
     if (selftest.code !== 0)
       throw new Error(`selftest of ${candidate.version} failed: ${selftest.timedOut ? "timed out" : selftestFailure(selftest.stdout, selftest.stderr, selftest.code)}`);
     u.log(`update: ${candidate.version} passed its selftest in ${Math.round((Date.now() - started) / 1000)} s`);
-    rmSync17(dir, { recursive: true, force: true });
-    renameSync14(partial, dir);
+    rmSync21(dir, { recursive: true, force: true });
+    renameSync15(partial, dir);
     return { ok: true, dir };
   } catch (error) {
-    rmSync17(partial, { recursive: true, force: true });
-    rmSync17(tarball, { force: true });
+    rmSync21(partial, { recursive: true, force: true });
+    rmSync21(tarball, { force: true });
     return { ok: false, error: maskCredentials(errorText(error)) };
   } finally {
     removeDatabaseFiles(dbCopy);
@@ -45862,13 +47382,13 @@ async function prepareRelease(u, candidate, deps) {
 }
 function activeVersion(paths) {
   const target = readLink(paths.currentLink);
-  return target === null ? null : basename9(target);
+  return target === null ? null : basename11(target);
 }
 function activateRelease(deps, version) {
   const { paths } = deps;
   if (!isVersion(version))
     return { ok: false, error: `"${version}" is not a version` };
-  const dir = join34(paths.versionsDir, version);
+  const dir = join39(paths.versionsDir, version);
   const release = readReleaseInfo(dir);
   if (release === null || !isCompleteRelease(dir))
     return { ok: false, error: `${version} is not prepared (${dir})` };
@@ -45892,22 +47412,22 @@ function activateRelease(deps, version) {
   let toBun = fromBun;
   if (deps.install?.bunOverride == null && fromBun !== null && privateTargetVersion(fromBun) !== null) {
     toBun = privateBunTarget(release.bun);
-    if (!existsSync18(join34(paths.runtimeDir, toBun)))
+    if (!existsSync20(join39(paths.runtimeDir, toBun)))
       return { ok: false, error: `Bun ${release.bun} for ${version} is not installed` };
   }
-  const activation = { from, to: version, startedAt: stamp, attempts: 0, fromBun, toBun, snapshot };
-  writeActivation(paths.stateDir, activation);
-  symlinkAtomic(join34("versions", version), paths.currentLink);
+  const activation2 = { from, to: version, startedAt: stamp, attempts: 0, fromBun, toBun, snapshot };
+  writeActivation(paths.stateDir, activation2);
+  symlinkAtomic(join39("versions", version), paths.currentLink);
   if (toBun !== null && toBun !== fromBun)
     linkRuntimeBun(paths.runtimeDir, toBun);
   patchUpdateState(paths.stateDir, { pending: null });
   deps.log(`update: current is now ${version} (was ${from ?? "none"})${snapshot === null ? "" : `, snapshot ${snapshot}`}`);
-  return { ok: true, activation };
+  return { ok: true, activation: activation2 };
 }
 function pruneVersions(paths, keep2, log2) {
   let names = [];
   try {
-    names = readdirSync14(paths.versionsDir);
+    names = readdirSync15(paths.versionsDir);
   } catch {
     return;
   }
@@ -45915,12 +47435,12 @@ function pruneVersions(paths, keep2, log2) {
   for (const name of names) {
     if (kept.has(name))
       continue;
-    rmSync17(join34(paths.versionsDir, name), { recursive: true, force: true });
-    log2(`update: removed ${join34(paths.versionsDir, name)}`);
+    rmSync21(join39(paths.versionsDir, name), { recursive: true, force: true });
+    log2(`update: removed ${join39(paths.versionsDir, name)}`);
   }
-  const buns = keep2.map((version) => readReleaseInfo(join34(paths.versionsDir, version))?.bun).filter((v) => v !== undefined);
+  const buns = keep2.map((version) => readReleaseInfo(join39(paths.versionsDir, version))?.bun).filter((v) => v !== undefined);
   for (const dir of unusedPrivateBuns(paths.runtimeDir, buns)) {
-    rmSync17(dir, { recursive: true, force: true });
+    rmSync21(dir, { recursive: true, force: true });
     log2(`update: removed ${dir}`);
   }
 }
@@ -45938,8 +47458,8 @@ var init_update = __esm(() => {
 });
 
 // src/daemon/updater.ts
-import { existsSync as existsSync19, readFileSync as readFileSync21 } from "fs";
-import { join as join35 } from "path";
+import { existsSync as existsSync21, readFileSync as readFileSync21 } from "fs";
+import { join as join40 } from "path";
 function describeHttp(http) {
   return http.state === "listening" ? `listening on ${http.port}` : http.error;
 }
@@ -46021,14 +47541,14 @@ async function startUpdater(ctx, opts = {}) {
         return null;
       }
     },
-    exists: existsSync19
+    exists: existsSync21
   })(v));
   const confirmed = new Promise((resolve2) => {
-    const activation = readActivation(paths.stateDir);
-    if (!isPendingActivation(activation) || activation.to !== version) {
+    const activation2 = readActivation(paths.stateDir);
+    if (!isPendingActivation(activation2) || activation2.to !== version) {
       if (release !== null) {
         try {
-          const cameFrom = activation !== null && activation.to === version && activation.confirmedAt && !activation.rollback ? activation.from : null;
+          const cameFrom = activation2 !== null && activation2.to === version && activation2.confirmedAt && !activation2.rollback ? activation2.from : null;
           const unblocked = unblockVersions(paths.stateDir, [version, ...cameFrom === null ? [] : [cameFrom]]);
           if (unblocked.length > 0)
             log2(`update: no longer blocked: ${unblocked.join(", ")} (${version} runs, confirmed)`);
@@ -46052,13 +47572,13 @@ async function startUpdater(ctx, opts = {}) {
       const t = now().getTime();
       if (listening && (opts.storeless === true || store.state === "ok")) {
         const stamp = now().toISOString();
-        const unblocked = unblockVersions(paths.stateDir, [version, ...activation.from === null ? [] : [activation.from]]);
-        writeActivation(paths.stateDir, { ...activation, confirmedAt: stamp, ...unblocked.length > 0 ? { unblocked } : {} });
-        updateInstallRecord(paths.installJson, { version, previousVersion: activation.from, updatedAt: stamp });
-        log2(`update: ${version} confirmed (from ${activation.from ?? "none"})${unblocked.length > 0 ? `; no longer blocked: ${unblocked.join(", ")}` : ""}`);
+        const unblocked = unblockVersions(paths.stateDir, [version, ...activation2.from === null ? [] : [activation2.from]]);
+        writeActivation(paths.stateDir, { ...activation2, confirmedAt: stamp, ...unblocked.length > 0 ? { unblocked } : {} });
+        updateInstallRecord(paths.installJson, { version, previousVersion: activation2.from, updatedAt: stamp });
+        log2(`update: ${version} confirmed (from ${activation2.from ?? "none"})${unblocked.length > 0 ? `; no longer blocked: ${unblocked.join(", ")}` : ""}`);
         try {
           const next = readUpdateState(paths.stateDir).pending?.version;
-          const keep2 = [version, ...activation.from === null ? [] : [activation.from], ...next !== undefined && isVersion(next) ? [next] : []];
+          const keep2 = [version, ...activation2.from === null ? [] : [activation2.from], ...next !== undefined && isVersion(next) ? [next] : []];
           if (preparing === null)
             pruneVersions(paths, keep2, log2);
         } catch (error) {
@@ -46121,8 +47641,8 @@ async function startUpdater(ctx, opts = {}) {
   async function tryActivate(force) {
     if (activating !== null || stopped)
       return { ok: false, reason: "already switching" };
-    const activation = readActivation(paths.stateDir);
-    if (isPendingActivation(activation) && activation.to === version)
+    const activation2 = readActivation(paths.stateDir);
+    if (isPendingActivation(activation2) && activation2.to === version)
       return { ok: false, reason: startingReason };
     const target = waiting ?? (() => {
       const pending2 = readUpdateState(paths.stateDir).pending;
@@ -46266,8 +47786,8 @@ async function startUpdater(ctx, opts = {}) {
     }
   }
   async function installNewest() {
-    const activation = readActivation(paths.stateDir);
-    waitingForConfirmation = isPendingActivation(activation) && activation.to === version;
+    const activation2 = readActivation(paths.stateDir);
+    waitingForConfirmation = isPendingActivation(activation2) && activation2.to === version;
     const healthy = await confirmed;
     waitingForConfirmation = false;
     if (!healthy || stopped)
@@ -46295,7 +47815,7 @@ async function startUpdater(ctx, opts = {}) {
     }
     if (waiting?.version === candidate.version)
       return;
-    if (isCompleteRelease(join35(paths.versionsDir, candidate.version))) {
+    if (isCompleteRelease(join40(paths.versionsDir, candidate.version))) {
       waitForIdle(candidate.version, false);
       return;
     }
@@ -46306,7 +47826,7 @@ async function startUpdater(ctx, opts = {}) {
       prepareWhenIdle(candidate, verdict.reason);
   }
   const pending = readUpdateState(paths.stateDir).pending;
-  if (pending && isVersion(pending.version) && release !== null && serviceManaged() && compareVersions(pending.version, version) > 0 && isCompleteRelease(join35(paths.versionsDir, pending.version)) && !blockedVersions(readUpdateState(paths.stateDir)).includes(pending.version)) {
+  if (pending && isVersion(pending.version) && release !== null && serviceManaged() && compareVersions(pending.version, version) > 0 && isCompleteRelease(join40(paths.versionsDir, pending.version)) && !blockedVersions(readUpdateState(paths.stateDir)).includes(pending.version)) {
     confirmed.then((healthy) => {
       if (healthy && !stopped)
         waitForIdle(pending.version, pending.now === true);
@@ -46326,7 +47846,7 @@ async function startUpdater(ctx, opts = {}) {
     if (serviceManaged())
       return null;
     const prepared = readUpdateState(paths.stateDir).pending?.version;
-    return prepared && isVersion(prepared) && compareVersions(prepared, version) > 0 && isCompleteRelease(join35(paths.versionsDir, prepared)) ? prepared : null;
+    return prepared && isVersion(prepared) && compareVersions(prepared, version) > 0 && isCompleteRelease(join40(paths.versionsDir, prepared)) ? prepared : null;
   };
   ctx.addStatus(() => {
     if (release === null)
@@ -46398,7 +47918,7 @@ async function startUpdater(ctx, opts = {}) {
     const target = typeof body.version === "string" ? body.version : readUpdateState(paths.stateDir).pending?.version;
     if (target === undefined || !isVersion(target))
       return Response.json({ error: "no prepared version: run meet-assistant update" }, { status: 409 });
-    if (!isCompleteRelease(join35(paths.versionsDir, target)))
+    if (!isCompleteRelease(join40(paths.versionsDir, target)))
       return Response.json({ error: `${target} is not prepared` }, { status: 409 });
     if (compareVersions(target, version) === 0)
       return Response.json({ error: `${target} is already running` }, { status: 409 });
@@ -46411,8 +47931,8 @@ async function startUpdater(ctx, opts = {}) {
       return Response.json({ error: readyWithoutService(target) }, { status: 409 });
     const force = body.now === true;
     patchUpdateState(paths.stateDir, { pending: { version: target, preparedAt: now().toISOString(), now: force } });
-    const activation = readActivation(paths.stateDir);
-    const starting = isPendingActivation(activation) && activation.to === version;
+    const activation2 = readActivation(paths.stateDir);
+    const starting = isPendingActivation(activation2) && activation2.to === version;
     const verdict = starting ? { idle: false, reason: startingReason } : force ? { idle: true, reason: null } : idleNow();
     waiting = { version: target, since: now().getTime(), force, reason: verdict.reason };
     setTimeout(() => {
@@ -46492,9 +48012,9 @@ __export(exports_main, {
   CONFIG_POLL_MS: () => CONFIG_POLL_MS,
   CA_VARS: () => CA_VARS
 });
-import { mkdirSync as mkdirSync21 } from "fs";
+import { mkdirSync as mkdirSync23 } from "fs";
 import { homedir } from "os";
-import { dirname as dirname14, join as join36 } from "path";
+import { dirname as dirname15, join as join41 } from "path";
 function createRegistry() {
   return { statusParts: [], routes: new Map, stops: [] };
 }
@@ -46506,7 +48026,7 @@ function statusExtras(cfg, sttKey) {
   return { version: VERSION2, language: cfg.language, stt: { provider: cfg.sttProvider, key: key2 } };
 }
 function recorderConfig(cfg) {
-  return { selfName: cfg.selfName ?? "", language: cfg.language, apiKey: sttApiKey(cfg), stt: sttSettings(cfg) };
+  return { selfName: cfg.selfName ?? "", language: cfg.language, apiKey: sttApiKey(cfg), stt: sttSettings(cfg), mergeGapMinutes: cfg.mergeGapMinutes };
 }
 function proxyEnv(aiEnv, started) {
   const out = {};
@@ -46552,20 +48072,20 @@ function placement(cfg, good, env, installJson) {
     extensionDir: set("MEET_ASSISTANT_EXTENSION_DIR") || record2 === null ? cfg.extensionDir : record2.extensionDir
   };
 }
-function writeStandby(file, entry, log2) {
+function writeStandby(file, entry2, log2) {
   try {
     const current2 = readJson(file);
     const state = typeof current2 === "object" && current2 !== null && !Array.isArray(current2) ? current2 : {};
-    if (entry === null) {
+    if (entry2 === null) {
       if (state.standby?.pid !== process.pid)
         return;
       delete state.standby;
     } else {
-      if (JSON.stringify(state.standby) === JSON.stringify(entry))
+      if (JSON.stringify(state.standby) === JSON.stringify(entry2))
         return;
-      state.standby = entry;
+      state.standby = entry2;
     }
-    mkdirSync21(dirname14(file), { recursive: true });
+    mkdirSync23(dirname15(file), { recursive: true });
     writeJsonAtomic2(file, state);
   } catch (error) {
     log2(`could not write ${file}: ${String(error)}`);
@@ -46638,7 +48158,7 @@ async function startDaemon(opts = {}) {
   }
   for (const warning of initial.warnings)
     log2(`config: ${warning}`);
-  const stateFile = join36(paths.stateDir, "daemon.json");
+  const stateFile = join41(paths.stateDir, "daemon.json");
   const { heartbeatMs, ...lockOptions } = opts.instance ?? {};
   let lost = () => {};
   const lock = new InstanceLock({ locksDir: paths.locksDir, log: log2, version: VERSION2, ...lockOptions, onLost: (by) => lost(by) });
@@ -46682,9 +48202,17 @@ function composeDaemon(opts, base, releaseInstance) {
     probe: opts.sttProbe
   });
   const startedAt = new Date().toISOString();
+  let activationWarning;
+  try {
+    activateGroupNotes(paths.stateDir, Date.parse(startedAt));
+    activationWarning = groupActivationWarning(paths.stateDir);
+  } catch (error) {
+    log2(`could not persist whole-meeting notes activation: ${String(error)}`);
+    activationWarning = "The daemon could not persist the whole-meeting notes activation file.";
+  }
   const writeState = (http) => {
     try {
-      mkdirSync21(paths.stateDir, { recursive: true });
+      mkdirSync23(paths.stateDir, { recursive: true });
       const state = { pid: process.pid, version: VERSION2, startedAt, http };
       writeJsonAtomic2(stateFile, state);
     } catch (error) {
@@ -46699,17 +48227,24 @@ function composeDaemon(opts, base, releaseInstance) {
     log: log2,
     build,
     extensionDir: where.extensionDir,
-    extensionFile: join36(paths.stateDir, "extension.json"),
+    extensionFile: join41(paths.stateDir, "extension.json"),
     childEntry: opts.childEntry,
     env,
     childEnv: () => pipelineChildEnv(config(), started),
-    statusExtras: () => statusExtras(config(), monitor.keyState()),
+    statusExtras: () => ({
+      ...statusExtras(config(), monitor.keyState()),
+      ...activationWarning && { groupNotesActivationWarning: activationWarning }
+    }),
     extensions: registry,
     notes: (dbId) => readNotes(store().db(), dbId, config().llmProvider === "none", store() !== PENDING_STORE),
+    groupNotesOffReason: () => config().llmProvider === "none" ? "AI notes are off (llm_provider is none)" : ctx?.groupNotesOffReason?.() ?? null,
+    checkGroupNotesOff: async () => config().llmProvider === "none" ? "AI notes are off (llm_provider is none)" : await ctx?.checkGroupNotesOff?.() ?? null,
+    onGroupChanged: () => ctx?.wakeGroupNotes?.(),
+    onFinished: (dir, rt) => authorizeFinishedGroupNotes(where.callsDir, dir, rt, () => hiddenCalls(store().db()), Date.now()),
     hidden: () => hiddenCalls(store().db()),
     callStore: () => {
       const db = store().db();
-      return db === null ? null : { duplicatesOf: (id) => duplicatesOf(db, id), deleteCalls: (ids) => deleteCalls(db, ids) };
+      return db === null ? null : deletionStore(db);
     },
     onRetitled: (dir, title) => {
       const db = store().db();
@@ -46726,6 +48261,7 @@ function composeDaemon(opts, base, releaseInstance) {
     onRecorded: (_page, _dir, status) => {
       if (status === "published")
         store().wake?.();
+      ctx?.wakeGroupNotes?.();
     },
     onAccountError: (reason) => monitor.refused(reason),
     onSweep: () => monitor.check(),
@@ -46770,6 +48306,7 @@ function composeDaemon(opts, base, releaseInstance) {
     const cfg = reloadConfig();
     monitor.check();
     startWhenConfigured();
+    context.wakeGroupNotes?.();
     const error = reader.error();
     return Response.json({ ok: error === null, error, warnings: error === null ? cfg.warnings : [] });
   });
@@ -46879,10 +48416,12 @@ var init_main = __esm(() => {
   init_instance();
   init_secret();
   init_service();
-  init_queries();
+  init_removal_store();
   init_monitor();
   init_wire_contract();
   init_store();
+  init_group_notes();
+  init_group_summaries();
   init_notes();
   init_version();
   init_ai_worker();
@@ -46909,11 +48448,11 @@ var init_main = __esm(() => {
 
 // src/db/import.ts
 import { Database as Database3 } from "bun:sqlite";
-import { existsSync as existsSync20, lstatSync as lstatSync2, mkdirSync as mkdirSync22, readlinkSync as readlinkSync2, realpathSync as realpathSync2, renameSync as renameSync15, statSync as statSync17, unlinkSync as unlinkSync2 } from "fs";
-import { basename as basename10, dirname as dirname15, isAbsolute as isAbsolute6, relative as relative2, resolve as resolve2, sep } from "path";
+import { existsSync as existsSync22, lstatSync as lstatSync10, mkdirSync as mkdirSync24, readlinkSync as readlinkSync2, realpathSync as realpathSync2, renameSync as renameSync16, statSync as statSync17, unlinkSync as unlinkSync2 } from "fs";
+import { basename as basename12, dirname as dirname16, isAbsolute as isAbsolute6, relative as relative2, resolve as resolve2, sep } from "path";
 function pathEntryExists(path) {
   try {
-    lstatSync2(path);
+    lstatSync10(path);
     return true;
   } catch (err) {
     if (err !== null && typeof err === "object" && "code" in err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
@@ -46985,7 +48524,7 @@ function readCounts(db) {
   };
 }
 function openSourceReadonly(path) {
-  if (!existsSync20(path))
+  if (!existsSync22(path))
     throw new ImportError(`source database not found: ${path}`);
   let db;
   try {
@@ -47035,23 +48574,23 @@ function expectedColumns() {
   return expectedColumnsCache;
 }
 function schemaProblems(db) {
-  const problems = [];
+  const problems2 = [];
   for (const [table, expected] of expectedColumns()) {
     if (!hasTable(db, table)) {
-      problems.push(`missing table ${table}`);
+      problems2.push(`missing table ${table}`);
       continue;
     }
     const actual = new Set(tableColumns(db, table));
     const missing = expected.filter((column) => !actual.has(column));
     if (missing.length > 0)
-      problems.push(`table ${table} lacks column(s) ${missing.join(", ")}`);
+      problems2.push(`table ${table} lacks column(s) ${missing.join(", ")}`);
   }
-  return problems;
+  return problems2;
 }
 function validateCurrentSchema(db) {
-  const problems = schemaProblems(db);
-  if (problems.length > 0)
-    throw new ImportError(`target schema after migration: ${problems.join("; ")}`);
+  const problems2 = schemaProblems(db);
+  if (problems2.length > 0)
+    throw new ImportError(`target schema after migration: ${problems2.join("; ")}`);
 }
 function compare(source, target) {
   const mismatches = [];
@@ -47068,7 +48607,7 @@ function compare(source, target) {
   return mismatches;
 }
 function sameExistingFile(first, second) {
-  if (!existsSync20(first) || !existsSync20(second))
+  if (!existsSync22(first) || !existsSync22(second))
     return false;
   const firstStat = statSync17(first);
   const secondStat = statSync17(second);
@@ -47078,19 +48617,19 @@ function canonicalizePotentialPath(path, seenSymlinks = new Set) {
   let existingAncestor = resolve2(path);
   const missingSuffix = [];
   while (!pathEntryExists(existingAncestor)) {
-    const parent = dirname15(existingAncestor);
+    const parent = dirname16(existingAncestor);
     if (parent === existingAncestor)
       break;
-    missingSuffix.unshift(basename10(existingAncestor));
+    missingSuffix.unshift(basename12(existingAncestor));
     existingAncestor = parent;
   }
-  const entry = lstatSync2(existingAncestor);
-  if (entry.isSymbolicLink()) {
+  const entry2 = lstatSync10(existingAncestor);
+  if (entry2.isSymbolicLink()) {
     const symlinkPath = resolve2(existingAncestor);
     if (seenSymlinks.has(symlinkPath))
       throw new ImportError(`symlink loop while resolving ${path}`);
     seenSymlinks.add(symlinkPath);
-    const target = resolve2(dirname15(symlinkPath), readlinkSync2(symlinkPath), ...missingSuffix);
+    const target = resolve2(dirname16(symlinkPath), readlinkSync2(symlinkPath), ...missingSuffix);
     return canonicalizePotentialPath(target, seenSymlinks);
   }
   return resolve2(realpathSync2(existingAncestor), ...missingSuffix);
@@ -47116,17 +48655,17 @@ function validateTargetPath(path) {
       throw new ImportError(`import target must be a normal filesystem database path, got "${path}"`);
     }
     const absolute = resolve2(path);
-    if (pathEntryExists(absolute) && existsSync20(absolute) && !statSync17(absolute).isFile()) {
+    if (pathEntryExists(absolute) && existsSync22(absolute) && !statSync17(absolute).isFile()) {
       throw new ImportError(`import target is not a regular file: ${path}`);
     }
-    let ancestor = dirname15(absolute);
+    let ancestor = dirname16(absolute);
     while (!pathEntryExists(ancestor)) {
-      const parent = dirname15(ancestor);
+      const parent = dirname16(ancestor);
       if (parent === ancestor)
         break;
       ancestor = parent;
     }
-    if (!existsSync20(ancestor) || !statSync17(ancestor).isDirectory()) {
+    if (!existsSync22(ancestor) || !statSync17(ancestor).isDirectory()) {
       throw new ImportError(`import target parent is not a directory: ${ancestor}`);
     }
   } catch (err) {
@@ -47134,15 +48673,15 @@ function validateTargetPath(path) {
   }
 }
 function importDb(opts) {
-  if (!existsSync20(opts.source))
+  if (!existsSync22(opts.source))
     throw new ImportError(`source database not found: ${opts.source}`);
   validateTargetPath(opts.target);
   const tempPath = `${opts.target}.import-tmp`;
   const managedPaths = [
     opts.target,
     tempPath,
-    ...SIDECARS.map((suffix2) => tempPath + suffix2),
-    ...SIDECARS.map((suffix2) => opts.target + suffix2)
+    ...SIDECARS.map((suffix) => tempPath + suffix),
+    ...SIDECARS.map((suffix) => opts.target + suffix)
   ];
   try {
     const sourceReal = realpathSync2(opts.source);
@@ -47150,8 +48689,8 @@ function importDb(opts) {
     const protectedSourcePaths = [
       suppliedSource,
       sourceReal,
-      ...SIDECARS.map((suffix2) => suppliedSource + suffix2),
-      ...SIDECARS.map((suffix2) => sourceReal + suffix2)
+      ...SIDECARS.map((suffix) => suppliedSource + suffix),
+      ...SIDECARS.map((suffix) => sourceReal + suffix)
     ];
     const protectedIdentities = [
       ...new Set(protectedSourcePaths.flatMap((path) => [
@@ -47199,8 +48738,8 @@ function importDb(opts) {
       if (pathEntryExists(opts.target) && !opts.force) {
         throw new ImportError(`target already exists: ${opts.target} \u2014 pass --force to replace it`);
       }
-      mkdirSync22(dirname15(opts.target), { recursive: true });
-      removeIfExists([tempPath, ...SIDECARS.map((suffix2) => tempPath + suffix2)]);
+      mkdirSync24(dirname16(opts.target), { recursive: true });
+      removeIfExists([tempPath, ...SIDECARS.map((suffix) => tempPath + suffix)]);
       ownedTmp = tempPath;
       src.exec(`VACUUM INTO '${ownedTmp.replace(/'/g, "''")}'`);
       const targetDb = new Database3(ownedTmp);
@@ -47227,12 +48766,12 @@ function importDb(opts) {
       if (target === undefined)
         throw new ImportError("database import failed: migrated target has no counts");
       const mismatches = compare(source, target);
-      removeIfExists(SIDECARS.map((suffix2) => ownedTmp + suffix2));
+      removeIfExists(SIDECARS.map((suffix) => ownedTmp + suffix));
       if (mismatches.length > 0) {
         report = { source, target, mismatches, dryRun: false };
       } else {
-        removeIfExists(SIDECARS.map((suffix2) => opts.target + suffix2));
-        renameSync15(ownedTmp, opts.target);
+        removeIfExists(SIDECARS.map((suffix) => opts.target + suffix));
+        renameSync16(ownedTmp, opts.target);
         ownedTmp = null;
         report = { source, target, mismatches, dryRun: false };
       }
@@ -47247,7 +48786,7 @@ function importDb(opts) {
     finalizationFailures.push(`closing source: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (ownedTmp !== null) {
-    for (const path of [ownedTmp, ...SIDECARS.map((suffix2) => ownedTmp + suffix2)]) {
+    for (const path of [ownedTmp, ...SIDECARS.map((suffix) => ownedTmp + suffix)]) {
       try {
         removeIfExists([path]);
       } catch (err) {
@@ -47291,7 +48830,8 @@ var init_import = __esm(() => {
     { from: 2, tables: ["calls_fts"] },
     { from: 3, tables: ["sentences_trigram"] },
     { from: 4, tables: ["chunks", "summary_vectors", "embed_meta", "query_cache"] },
-    { from: 7, tables: ["headline_vectors", "summary_bullets"] }
+    { from: 7, tables: ["headline_vectors", "summary_bullets"] },
+    { from: 12, tables: ["archive_identity"] }
   ];
   CURRENT_REQUIRED_TABLES = REQUIRED_TABLES_BY_VERSION.flatMap((requirement) => [...requirement.tables]);
   IMPORT_FIELDS = [
@@ -54282,12 +55822,12 @@ function _startsWith(prefix, params) {
     prefix
   });
 }
-function _endsWith(suffix2, params) {
+function _endsWith(suffix, params) {
   return new $ZodCheckEndsWith({
     check: "string_format",
     format: "ends_with",
     ...normalizeParams(params),
-    suffix: suffix2
+    suffix
   });
 }
 function _overwrite(tx) {
@@ -54825,32 +56365,32 @@ class JSONSchemaGenerator {
     const root = this.seen.get(schema);
     if (!root)
       throw new Error("Unprocessed schema. This is a bug in Zod.");
-    const makeURI = (entry) => {
+    const makeURI = (entry2) => {
       const defsSegment = this.target === "draft-2020-12" ? "$defs" : "definitions";
       if (params.external) {
-        const externalId = params.external.registry.get(entry[0])?.id;
+        const externalId = params.external.registry.get(entry2[0])?.id;
         const uriGenerator = params.external.uri ?? ((id2) => id2);
         if (externalId) {
           return { ref: uriGenerator(externalId) };
         }
-        const id = entry[1].defId ?? entry[1].schema.id ?? `schema${this.counter++}`;
-        entry[1].defId = id;
+        const id = entry2[1].defId ?? entry2[1].schema.id ?? `schema${this.counter++}`;
+        entry2[1].defId = id;
         return { defId: id, ref: `${uriGenerator("__shared")}#/${defsSegment}/${id}` };
       }
-      if (entry[1] === root) {
+      if (entry2[1] === root) {
         return { ref: "#" };
       }
       const uriPrefix = `#`;
       const defUriPrefix = `${uriPrefix}/${defsSegment}/`;
-      const defId = entry[1].schema.id ?? `__schema${this.counter++}`;
+      const defId = entry2[1].schema.id ?? `__schema${this.counter++}`;
       return { defId, ref: defUriPrefix + defId };
     };
-    const extractToDef = (entry) => {
-      if (entry[1].schema.$ref) {
+    const extractToDef = (entry2) => {
+      if (entry2[1].schema.$ref) {
         return;
       }
-      const seen = entry[1];
-      const { ref, defId } = makeURI(entry);
+      const seen = entry2[1];
+      const { ref, defId } = makeURI(entry2);
       seen.def = { ...seen.schema };
       if (defId)
         seen.defId = defId;
@@ -54861,38 +56401,38 @@ class JSONSchemaGenerator {
       schema2.$ref = ref;
     };
     if (params.cycles === "throw") {
-      for (const entry of this.seen.entries()) {
-        const seen = entry[1];
+      for (const entry2 of this.seen.entries()) {
+        const seen = entry2[1];
         if (seen.cycle) {
           throw new Error("Cycle detected: " + `#/${seen.cycle?.join("/")}/<root>` + '\n\nSet the `cycles` parameter to `"ref"` to resolve cyclical schemas with defs.');
         }
       }
     }
-    for (const entry of this.seen.entries()) {
-      const seen = entry[1];
-      if (schema === entry[0]) {
-        extractToDef(entry);
+    for (const entry2 of this.seen.entries()) {
+      const seen = entry2[1];
+      if (schema === entry2[0]) {
+        extractToDef(entry2);
         continue;
       }
       if (params.external) {
-        const ext = params.external.registry.get(entry[0])?.id;
-        if (schema !== entry[0] && ext) {
-          extractToDef(entry);
+        const ext = params.external.registry.get(entry2[0])?.id;
+        if (schema !== entry2[0] && ext) {
+          extractToDef(entry2);
           continue;
         }
       }
-      const id = this.metadataRegistry.get(entry[0])?.id;
+      const id = this.metadataRegistry.get(entry2[0])?.id;
       if (id) {
-        extractToDef(entry);
+        extractToDef(entry2);
         continue;
       }
       if (seen.cycle) {
-        extractToDef(entry);
+        extractToDef(entry2);
         continue;
       }
       if (seen.count > 1) {
         if (params.reused === "ref") {
-          extractToDef(entry);
+          extractToDef(entry2);
           continue;
         }
       }
@@ -54924,8 +56464,8 @@ class JSONSchemaGenerator {
           path: seen.path ?? []
         });
     };
-    for (const entry of [...this.seen.entries()].reverse()) {
-      flattenRef(entry[0], { target: this.target });
+    for (const entry2 of [...this.seen.entries()].reverse()) {
+      flattenRef(entry2[0], { target: this.target });
     }
     const result = {};
     if (this.target === "draft-2020-12") {
@@ -54943,8 +56483,8 @@ class JSONSchemaGenerator {
     }
     Object.assign(result, root.def);
     const defs = params.external?.defs ?? {};
-    for (const entry of this.seen.entries()) {
-      const seen = entry[1];
+    for (const entry2 of this.seen.entries()) {
+      const seen = entry2[1];
       if (seen.def && seen.defId) {
         defs[seen.defId] = seen.def;
       }
@@ -54969,8 +56509,8 @@ function toJSONSchema(input, _params) {
   if (input instanceof $ZodRegistry) {
     const gen2 = new JSONSchemaGenerator(_params);
     const defs = {};
-    for (const entry of input._idmap.entries()) {
-      const [_, schema] = entry;
+    for (const entry2 of input._idmap.entries()) {
+      const [_, schema] = entry2;
       gen2.process(schema);
     }
     const schemas = {};
@@ -54979,8 +56519,8 @@ function toJSONSchema(input, _params) {
       uri: _params?.uri,
       defs
     };
-    for (const entry of input._idmap.entries()) {
-      const [key2, schema] = entry;
+    for (const entry2 of input._idmap.entries()) {
+      const [key2, schema] = entry2;
       schemas[key2] = gen2.emit(schema, {
         ..._params,
         external: external2
@@ -67465,8 +69005,8 @@ var exports_selftest = {};
 __export(exports_selftest, {
   runSelftest: () => runSelftest
 });
-import { existsSync as existsSync21, readdirSync as readdirSync15, readFileSync as readFileSync22 } from "fs";
-import { join as join37 } from "path";
+import { existsSync as existsSync23, readdirSync as readdirSync16, readFileSync as readFileSync22 } from "fs";
+import { join as join42 } from "path";
 function flagValue(argv, name) {
   const index = argv.indexOf(name);
   const value = index === -1 ? undefined : argv[index + 1];
@@ -67525,9 +69065,9 @@ async function runSelftest(argv, opts = {}) {
       const version2 = Number(db.query("PRAGMA user_version").get().user_version);
       if (version2 < CURRENT_SCHEMA_VERSION)
         throw new Error(`migrated only to ${version2}`);
-      const problems = schemaProblems(db);
-      if (problems.length > 0)
-        throw new Error(problems.join("; "));
+      const problems2 = schemaProblems(db);
+      if (problems2.length > 0)
+        throw new Error(problems2.join("; "));
       const calls = db.query("SELECT COUNT(*) AS n FROM calls").get().n;
       return `${copied}schema ${version2}, ${calls} calls, migrated in ${Date.now() - migrateStarted} ms`;
     } finally {
@@ -67542,19 +69082,19 @@ async function runSelftest(argv, opts = {}) {
     return cfg.warnings.length === 0 ? `${cfg.configPath} reads cleanly` : `${cfg.configPath}: ${cfg.warnings.length} warning(s)`;
   }));
   checks4.push(await check2("prompts", () => {
-    const dir = join37(appDir, "prompts");
-    const names = existsSync21(dir) ? readdirSync15(dir).filter((name) => name.endsWith(".md")) : [];
+    const dir = join42(appDir, "prompts");
+    const names = existsSync23(dir) ? readdirSync16(dir).filter((name) => name.endsWith(".md")) : [];
     if (!names.includes("summary.md"))
       throw new Error(`${dir} has no summary.md`);
     for (const name of names)
-      if (readFileSync22(join37(dir, name), "utf8").trim() === "")
+      if (readFileSync22(join42(dir, name), "utf8").trim() === "")
         throw new Error(`${name} is empty`);
     return `${names.length} prompt(s)`;
   }));
   checks4.push(await check2("extension", () => {
-    const problems = templateProblems(join37(appDir, "extension"));
-    if (problems.length > 0)
-      throw new Error(problems.join("; "));
+    const problems2 = templateProblems(join42(appDir, "extension"));
+    if (problems2.length > 0)
+      throw new Error(problems2.join("; "));
     return "template complete";
   }));
   checks4.push(await check2("codec", async () => {
@@ -67954,9 +69494,9 @@ var init_action_items = __esm(() => {
 });
 
 // src/install/daemon-client.ts
-import { randomUUID } from "crypto";
+import { randomUUID as randomUUID3 } from "crypto";
 async function hello(address, timeoutMs = 2000) {
-  const nonce = randomUUID();
+  const nonce = randomUUID3();
   let response;
   try {
     response = await address.fetch(`${origin(address.port)}${ROUTES.hello}?nonce=${nonce}`, { signal: AbortSignal.timeout(timeoutMs) });
@@ -68025,18 +69565,18 @@ function createStdinPrompt() {
       output,
       terminal: true
     });
-    const suffix2 = opts.default === undefined ? "" : ` [${opts.default}]`;
+    const suffix = opts.default === undefined ? "" : ` [${opts.default}]`;
     try {
       let answer;
       if (opts.secret) {
-        process.stdout.write(`${question}${suffix2}: `);
+        process.stdout.write(`${question}${suffix}: `);
         muted = true;
         answer = await readline2.question("");
         muted = false;
         process.stdout.write(`
 `);
       } else {
-        answer = await readline2.question(`${question}${suffix2}: `);
+        answer = await readline2.question(`${question}${suffix}: `);
       }
       return answer.trim() === "" && opts.default !== undefined ? opts.default : answer;
     } finally {
@@ -68048,7 +69588,7 @@ function createStdinPrompt() {
 var init_prompt2 = () => {};
 
 // src/install/seams.ts
-import { existsSync as existsSync22, readFileSync as readFileSync24 } from "fs";
+import { existsSync as existsSync24, readFileSync as readFileSync24 } from "fs";
 function readFileOrNull(path) {
   try {
     return readFileSync24(path, "utf8");
@@ -68086,7 +69626,7 @@ function defaultSeams() {
     interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
     prompt: createStdinPrompt(),
     readFile: readFileOrNull,
-    exists: existsSync22,
+    exists: existsSync24,
     freeBytes: freeBytesAt,
     waitForEnter,
     runOnTerminal: async (cmd, env) => {
@@ -68294,9 +69834,9 @@ function runDoctor(db, cfg, deps, dbError) {
     if (version2 > CURRENT_SCHEMA_VERSION) {
       newerNote = ` \u2014 newer than this build (${CURRENT_SCHEMA_VERSION}): update meet-assistant`;
     }
-    const problems = schemaProblems(db);
-    if (problems.length > 0)
-      throw new Error(problems.join("; "));
+    const problems2 = schemaProblems(db);
+    if (problems2.length > 0)
+      throw new Error(problems2.join("; "));
     counts = readCounts(db);
     const skipKey = indexSkipKey(embedKeyFingerprint(cfg), cfg.embedMaxBatch);
     queueDetail = `summarize ${getPendingCalls(db, {}).length}, index ${getPendingIndex(db, { skipKey }).length}`;
@@ -68612,8 +70152,8 @@ var init_wizard = __esm(() => {
 });
 
 // src/install/checks.ts
-import { existsSync as existsSync23, readFileSync as readFileSync26, statSync as statSync19 } from "fs";
-import { join as join38 } from "path";
+import { existsSync as existsSync25, readFileSync as readFileSync26, statSync as statSync19 } from "fs";
+import { join as join43 } from "path";
 function readText2(path) {
   try {
     return readFileSync26(path, "utf8");
@@ -68635,9 +70175,18 @@ async function codecCheck() {
 }
 async function runInstallChecks(d) {
   const checks4 = [];
+  const deletionCheck = (status) => {
+    const problems2 = status?.deletionProblems ?? pendingRemovalProblems(d.paths.recordingsDir, d.db ? deletionStore(d.db) : undefined);
+    if (problems2.length)
+      checks4.push(warn("deletions", problems2.join("; ")));
+  };
+  const invalidWindow = d.config.warnings.filter((warning) => warning.includes("merge_gap_minutes"));
+  if (invalidWindow.length)
+    checks4.push(warn("rejoins", invalidWindow.join("; ")));
   const read2 = readInstallRecord(d.paths.installJson);
   if (read2.kind !== "ok") {
     checks4.push(warn("install", read2.kind === "none" ? `not installed in ${d.paths.dataRoot} (run ./install.sh from a clone)` : read2.kind === "legacy" ? `${d.paths.installJson} is from the old meet-assistant install: run ./install.sh` : `${d.paths.installJson}: ${read2.error} (run meet-assistant install --repair)`));
+    deletionCheck();
     checks4.push(await codecCheck());
     return checks4;
   }
@@ -68648,7 +70197,7 @@ async function runInstallChecks(d) {
   const release = readReleaseInfo(paths.currentLink);
   checks4.push(release === null || current2 === null ? fail("release", `${paths.currentLink} does not point at a complete release: run ./install.sh again`) : release.version !== current2 ? warn("release", `${paths.currentLink} \u2192 versions/${current2} holds ${release.version}`) : ok("release", `current \u2192 versions/${current2}`));
   const boot = readText2(paths.bootJs);
-  const shipped = readText2(join38(paths.currentLink, BOOT_FILE));
+  const shipped = readText2(join43(paths.currentLink, BOOT_FILE));
   checks4.push(boot === null ? fail("launcher", `${paths.bootJs} is missing: run meet-assistant install --repair`) : shipped !== null && shipped !== boot ? warn("launcher", `${paths.bootJs} differs from the one ${current2} ships: run meet-assistant install --repair`) : ok("launcher", paths.bootJs));
   const link = runtimeLinkTarget(paths.runtimeDir);
   if (link === null)
@@ -68660,24 +70209,24 @@ async function runInstallChecks(d) {
     checks4.push(reported === null ? fail("bun", `${paths.runtimeBun} \u2192 ${link} does not run: ${failure2(version2, "bun --version")}`) : release !== null && record4.bunOverride === null && reported !== release.bun ? warn("bun", `Bun ${reported}, but ${release.version} is pinned to ${release.bun}: run meet-assistant install --repair`) : ok("bun", `Bun ${reported} (${link})`));
   }
   const shim = readText2(record4.shimPath);
-  const onPath = (d.env.PATH ?? "").split(":").includes(join38(record4.shimPath, ".."));
+  const onPath = (d.env.PATH ?? "").split(":").includes(join43(record4.shimPath, ".."));
   checks4.push(shim !== expectedShim(paths) ? warn("command", `${record4.shimPath} is ${shim === null ? "missing" : "not ours"}: run ${paths.runtimeBun} ${paths.bootJs} install --repair`) : ok("command", `${record4.shimPath}${onPath ? "" : " (not on PATH: open a new terminal, or use the full path)"}`));
   const unit = unitPath(record4.serviceKind, d.home);
   if (unit !== null) {
-    const expected = renderUnit(record4.serviceKind, { dataRoot: paths.dataRoot, bun: paths.runtimeBun, bootJs: paths.bootJs, serviceLog: join38(paths.logsDir, "service.out") });
+    const expected = renderUnit(record4.serviceKind, { dataRoot: paths.dataRoot, bun: paths.runtimeBun, bootJs: paths.bootJs, serviceLog: join43(paths.logsDir, "service.out") });
     const text2 = readText2(unit);
     const manager = { run: d.run, uid: d.uid, readFile: () => text2 };
     const state = await serviceState(record4.serviceKind, manager, text2 !== null);
     const stale = text2 !== null && state.state !== "not_loaded" && state.state !== "disabled" ? await loadedDefinitionDiffers(record4.serviceKind, manager, d.home) : null;
     const outdated = text2 === null ? `${unit} is missing` : text2 !== expected ? `${unit} is outdated` : null;
-    const problems = [
+    const problems2 = [
       outdated,
       stale === true ? "the service still runs its previous definition" : null,
       state.state === "running" ? null : describeServiceState(state)
     ].filter((p) => p !== null);
     const fix = outdated !== null ? "meet-assistant install --repair" : stale === true ? "meet-assistant restart" : state.state === "crashing" ? null : "meet-assistant install --repair, or meet-assistant start";
-    const detail = `${problems.join("; ")}${fix === null ? "" : ` (${fix})`}`;
-    checks4.push(problems.length === 0 ? ok("service", `${describeServiceState(state)}, ${unit}`) : state.state === "crashing" ? fail("service", detail) : warn("service", detail));
+    const detail = `${problems2.join("; ")}${fix === null ? "" : ` (${fix})`}`;
+    checks4.push(problems2.length === 0 ? ok("service", `${describeServiceState(state)}, ${unit}`) : state.state === "crashing" ? fail("service", detail) : warn("service", detail));
   }
   const secret = loadSecret(paths.secretFile);
   if (secret === null)
@@ -68694,14 +70243,14 @@ async function runInstallChecks(d) {
   const extDir = d.config.extensionDir ?? record4.extensionDir;
   const built = installedBuildId(extDir);
   const expectedBuild = secret !== null && release !== null ? buildIdFor(release.version, secret, port) : null;
-  const worker = readText2(join38(extDir, "worker.js"));
-  const manifest = readText2(join38(extDir, "manifest.json"));
+  const worker = readText2(join43(extDir, "worker.js"));
+  const manifest = readText2(join43(extDir, "manifest.json"));
   const extProblems = [
     built === null ? `${extDir} has no build` : null,
     expectedBuild !== null && built !== null && built !== expectedBuild ? `built as ${built}, expected ${expectedBuild}` : null,
     secret !== null && worker !== null && !worker.includes(secret) ? "its worker holds another secret (the daemon will refuse it)" : null,
     manifest !== null && !manifest.includes(`${serviceOrigin(port)}/*`) ? `its manifest does not allow ${serviceOrigin(port)}` : null,
-    existsSync23(join38(extDir, EXTENSION_MARKER)) ? null : "no marker file (not written by the installer)"
+    existsSync25(join43(extDir, EXTENSION_MARKER)) ? null : "no marker file (not written by the installer)"
   ].filter((p) => p !== null);
   let connected = "";
   let daemon = null;
@@ -68721,11 +70270,12 @@ async function runInstallChecks(d) {
   checks4.push(extProblems.length === 0 ? ok("extension", `${extDir} (${built})${connected}`) : warn("extension", `${extProblems.join("; ")}: meet-assistant extension rebuild, then reload it in chrome://extensions${connected}`));
   if (daemon !== null)
     checks4.push(...daemonChecks(daemon, d.now().getTime()));
+  deletionCheck(daemon);
   const update = updateView(readUpdateState(paths.stateDir));
   checks4.push(update.state === "error" || update.state === "offline" ? warn("updates", `${update.state}: ${update.error ?? "unknown"}${update.checkedAt ? ` (checked ${update.checkedAt})` : ""}`) : ok("updates", update.state === null ? update.checkedAt === null ? "not checked yet" : `checked ${update.checkedAt}` : `${update.state}${update.available ? `, ${update.available} available` : ""}${update.checkedAt ? ` (checked ${update.checkedAt})` : ""}`));
   const reverted = update.revert;
   if (reverted !== null) {
-    checks4.push(warn("last update", `${reverted.reason} and was reverted to ${reverted.from} at ${reverted.at}; it is blocked from automatic updates. See ${join38(paths.logsDir, "daemon.log")}; \`meet-assistant update --allow-blocked\` retries it`));
+    checks4.push(warn("last update", `${reverted.reason} and was reverted to ${reverted.from} at ${reverted.at}; it is blocked from automatic updates. See ${join43(paths.logsDir, "daemon.log")}; \`meet-assistant update --allow-blocked\` retries it`));
   }
   const rolledBack = update.rollback;
   if (rolledBack !== null) {
@@ -68745,7 +70295,7 @@ async function runInstallChecks(d) {
   return checks4;
 }
 function standbyCheck(stateDir, dataRoot, alive) {
-  const standby = liveStandby(join38(stateDir, "daemon.json"), alive);
+  const standby = liveStandby(join43(stateDir, "daemon.json"), alive);
   if (standby === null)
     return null;
   const holder = standby.holder === null ? "a daemon that is still starting" : `pid ${standby.holder.pid} (${standby.holder.version})`;
@@ -68767,6 +70317,8 @@ function daemonChecks(status, now) {
   const configCheck = serviceConfigCheck(status.config);
   if (configCheck !== null)
     checks4.push(configCheck);
+  if (status.groupNotesActivationWarning)
+    checks4.push(warn("whole-meeting notes", status.groupNotesActivationWarning));
   const stt = status.stt;
   if (stt !== undefined) {
     const keyName = stt.provider === "deepinfra" ? "deepinfra_api_key" : "stt_api_key";
@@ -68838,10 +70390,12 @@ var ok = (name, detail) => ({ name, ok: true, fatal: false, detail }), warn = (n
 var init_checks4 = __esm(() => {
   init_select();
   init_service2();
-  init_schema2();
+  init_schema();
   init_flac();
   init_instance();
   init_paths2();
+  init_remove();
+  init_removal_store();
   init_secret();
   init_daemon_client();
   init_extension_fill();
@@ -68855,7 +70409,7 @@ var init_checks4 = __esm(() => {
 });
 
 // src/install/report.ts
-import { readdirSync as readdirSync16 } from "fs";
+import { readdirSync as readdirSync17 } from "fs";
 function knownSecrets(cfg, secret) {
   const values = [];
   for (const spec of CONFIG_KEYS) {
@@ -68877,7 +70431,7 @@ function maskSecrets(text2, secrets) {
 }
 function installedVersions(versionsDir) {
   try {
-    return readdirSync16(versionsDir).sort();
+    return readdirSync17(versionsDir).sort();
   } catch {
     return [];
   }
@@ -68910,8 +70464,8 @@ var init_report = __esm(() => {
 });
 
 // src/status.ts
-import { existsSync as existsSync24 } from "fs";
-import { join as join39 } from "path";
+import { existsSync as existsSync26 } from "fs";
+import { join as join44 } from "path";
 function ago(ms, now) {
   const s = Math.max(0, Math.round((now - ms) / 1000));
   if (s < 90)
@@ -68947,7 +70501,7 @@ async function collectStatus(d) {
   const daemon = status !== null && status.ok && status.status === 200 && typeof status.body === "object" ? status.body : null;
   const kind = install?.serviceKind ?? defaultServiceKind(d.platform);
   const unit = unitPath(kind, d.home);
-  const manager = install === null && !existsSync24(unit ?? "/nonexistent") ? { state: "none" } : await serviceState(kind, { run: d.run, uid: d.uid }, unit !== null && existsSync24(unit));
+  const manager = install === null && !existsSync26(unit ?? "/nonexistent") ? { state: "none" } : await serviceState(kind, { run: d.run, uid: d.uid }, unit !== null && existsSync26(unit));
   const version2 = daemon?.version ?? activeVersion(d.paths) ?? d.version;
   let service;
   if (who === "ours")
@@ -68960,7 +70514,7 @@ async function collectStatus(d) {
     service = { level: "off", text: "not installed: run ./install.sh from a clone", daemon: who, manager: manager.state };
   else
     service = { level: "error", text: `not running: ${describeServiceState(manager)}`, daemon: who, manager: manager.state };
-  const standby = liveStandby(join39(d.paths.stateDir, "daemon.json"), d.alive ?? pidAlive);
+  const standby = liveStandby(join44(d.paths.stateDir, "daemon.json"), d.alive ?? pidAlive);
   if (standby !== null) {
     const since2 = Date.parse(standby.since);
     const waited = Number.isFinite(since2) ? ` since ${ago(since2, now.getTime())}` : "";
@@ -69030,10 +70584,12 @@ async function collectStatus(d) {
   } : { level: daemon === null ? "off" : "warn", provider: d.config.llmProvider, identity: null, model, text: `${d.config.llmProvider}${model ? `, ${model}` : ""}${daemon === null ? "" : " (the service does not report AI state yet)"}` };
   let counts = null;
   let dbError = null;
-  if (d.config.dbPath !== ":memory:" && existsSync24(d.config.dbPath)) {
+  let deletionIssues = daemon?.deletionProblems;
+  if (d.config.dbPath !== ":memory:" && existsSync26(d.config.dbPath)) {
     try {
       const db = d.openDbReadonly(d.config.dbPath);
       try {
+        deletionIssues ??= pendingRemovalProblems(d.paths.recordingsDir, deletionStore(db));
         counts = callCounts(db, now);
       } finally {
         db.close();
@@ -69072,8 +70628,15 @@ async function collectStatus(d) {
   const refused = daemon?.store?.failed ?? 0;
   const refusedText = refused > 0 ? `; ${refused} recorded call(s) the database refused (see meet-assistant logs, then meet-assistant retry)` : "";
   const calls = counts === null ? { level: dbError === null ? refused > 0 ? "warn" : "off" : "error", total: null, text: `${dbError === null ? "no database yet" : `database unreadable: ${dbError}`}${refusedText}` } : notesOff ? { level: refused > 0 ? "warn" : "ok", ...counts, pending: 0, text: `${counts.total} total, ${counts.today} today, AI notes off${refusedText}` } : { level: counts.failed > 0 || refused > 0 ? "warn" : "ok", ...counts, text: `${counts.total} total, ${counts.today} today, ${counts.pending} waiting for notes, ${counts.failed} failed${refusedText}` };
+  deletionIssues ??= pendingRemovalProblems(d.paths.recordingsDir);
   return {
     version: version2,
+    ...deletionIssues.length > 0 ? { deletions: { level: "warn", text: deletionIssues.join("; ") } } : {},
+    ...daemon?.mergeGapMinutes !== undefined && { rejoins: {
+      mergeGapMinutes: daemon.mergeGapMinutes,
+      level: daemon.mergeGapMinutes > 0 ? "ok" : "off",
+      text: daemon.mergeGapMinutes > 0 ? `group within ${daemon.mergeGapMinutes} min` : "automatic grouping off"
+    } },
     install: { installed: install !== null, channel: install?.channel ?? null, dataRoot: d.paths.dataRoot },
     service,
     extension,
@@ -69097,6 +70660,8 @@ function formatStatus(r) {
     ["search", r.search],
     ["updates", r.updates],
     ["calls", r.calls],
+    ...r.rejoins ? [["rejoins", r.rejoins]] : [],
+    ...r.deletions ? [["deletions", r.deletions]] : [],
     ...r.config ? [["config", r.config]] : []
   ];
   return [
@@ -69118,14 +70683,16 @@ var init_status = __esm(() => {
   init_update_state();
   init_service2();
   init_instance();
+  init_remove();
+  init_removal_store();
   init_secret();
   NEEDS_NOTES = NEEDS_SUMMARY;
   MARK = { ok: "  ", warn: "! ", off: "- ", error: "x " };
 });
 
 // src/cli/commands/logs.ts
-import { closeSync as closeSync10, openSync as openSync10, readFileSync as readFileSync27, readSync as readSync6, statSync as statSync20 } from "fs";
-import { join as join40 } from "path";
+import { closeSync as closeSync11, openSync as openSync11, readFileSync as readFileSync27, readSync as readSync7, statSync as statSync20 } from "fs";
+import { join as join45 } from "path";
 function lastLines(file, n, rotated = 3) {
   const lines = [];
   for (const path of [file, ...Array.from({ length: rotated }, (_, i) => `${file}.${i + 1}`)]) {
@@ -69164,10 +70731,10 @@ async function followLog(file, out, o) {
     if (size < offset)
       offset = 0;
     if (size > offset) {
-      const fd = openSync10(file, "r");
+      const fd = openSync11(file, "r");
       try {
         const buffer = Buffer.alloc(size - offset);
-        readSync6(fd, buffer, 0, buffer.length, offset);
+        readSync7(fd, buffer, 0, buffer.length, offset);
         offset = size;
         const text2 = partial2 + buffer.toString("utf8");
         const parts = text2.split(`
@@ -69176,7 +70743,7 @@ async function followLog(file, out, o) {
         for (const line of parts)
           out.out(line);
       } finally {
-        closeSync10(fd);
+        closeSync11(fd);
       }
     }
     await o.sleep(500);
@@ -69199,7 +70766,7 @@ function makeLogsCommand(seams, stop = () => false) {
         if (!Number.isInteger(lines) || lines < 0)
           throw new CliError(`-n must be a whole number, got "${raw}"`);
       }
-      const file = join40(paths.logsDir, args.flags.service === true ? "service.out" : "daemon.log");
+      const file = join45(paths.logsDir, args.flags.service === true ? "service.out" : "daemon.log");
       const shown = lastLines(file, lines);
       if (shown.length === 0 && !follow) {
         deps.io.err(`No log yet at ${file}.`);
@@ -69295,7 +70862,7 @@ var init_version2 = __esm(() => {
 });
 
 // src/cli/commands/doctor.ts
-import { join as join41 } from "path";
+import { join as join46 } from "path";
 function makeDoctorCommand(seams) {
   return {
     name: "doctor",
@@ -69322,8 +70889,13 @@ function makeDoctorCommand(seams) {
         fetch: seams.fetch,
         uid: seams.uid,
         now: deps.now,
-        deep: booleanFlag(args, "deep")
+        deep: booleanFlag(args, "deep"),
+        db
       });
+      const activationWarning = groupActivationWarning(paths.stateDir);
+      if (activationWarning && !install.some((check3) => check3.name === "whole-meeting notes")) {
+        install.push({ name: "whole-meeting notes", ok: false, fatal: false, detail: activationWarning });
+      }
       const fromDaemon = new Set(install.map((check3) => check3.name));
       const report = buildReport([...base.checks.slice(0, 1), ...install, ...base.checks.slice(1).filter((check3) => !fromDaemon.has(check3.name))]);
       const text2 = formatDoctor(report);
@@ -69348,7 +70920,7 @@ function makeDoctorCommand(seams) {
         }
         const version3 = bufferedOutput();
         await makeVersionCommand(seams).run({ command: "version", positionals: [], flags: {} }, { ...deps, io: version3 });
-        const file = join41(paths.logsDir, `report-${deps.now().toISOString().replaceAll(":", "").replace(/\.\d+Z$/, "Z")}.txt`);
+        const file = join46(paths.logsDir, `report-${deps.now().toISOString().replaceAll(":", "").replace(/\.\d+Z$/, "Z")}.txt`);
         writeFileAtomic(file, buildDiagnosticReport({
           now: deps.now(),
           statusText,
@@ -69356,7 +70928,7 @@ function makeDoctorCommand(seams) {
           versionText: version3.lines.join(`
 `),
           versions: installedVersions(paths.versionsDir),
-          logLines: lastLines(join41(paths.logsDir, "daemon.log"), REPORT_LOG_LINES),
+          logLines: lastLines(join46(paths.logsDir, "daemon.log"), REPORT_LOG_LINES),
           secrets: knownSecrets(cfg, loadSecret(paths.secretFile))
         }), 384);
         deps.io.out(`
@@ -69376,6 +70948,7 @@ var init_doctor2 = __esm(() => {
   init_report();
   init_seams();
   init_paths();
+  init_group_notes();
   init_secret();
   init_status();
   init_logs();
@@ -69406,7 +70979,7 @@ async function copyToClipboard(run, platform, env, text2) {
 }
 
 // src/cli/commands/extension.ts
-import { join as join42 } from "path";
+import { join as join47 } from "path";
 function makeExtensionCommand(seams) {
   return {
     name: "extension",
@@ -69430,7 +71003,7 @@ function makeExtensionCommand(seams) {
         if (secret === null)
           throw new CliError(`no secret at ${paths.secretFile}: run meet-assistant install --repair`);
         const result = fillExtension({
-          templateDir: join42(paths.currentLink, "extension"),
+          templateDir: join47(paths.currentLink, "extension"),
           outDir: dir,
           token: secret,
           linkSecret: linkSecret(secret),
@@ -69645,10 +71218,10 @@ async function mcpEntry(run, env, client, shim) {
   return got.stdout.includes(shim) ? "ours" : "other";
 }
 async function registerMcp(run, env, client, shim) {
-  const entry = await mcpEntry(run, env, client, shim);
-  if (entry === "ours")
+  const entry2 = await mcpEntry(run, env, client, shim);
+  if (entry2 === "ours")
     return "unchanged";
-  if (entry === "other") {
+  if (entry2 === "other") {
     const removed = await run(removeArgs(client), { env, timeoutMs: 30000 });
     if (removed.code !== 0)
       return { error: failure2(removed, `${client.name} mcp remove`) };
@@ -69656,13 +71229,13 @@ async function registerMcp(run, env, client, shim) {
   const added = await run(addArgs(client, shim), { env, timeoutMs: 30000 });
   if (added.code !== 0)
     return { error: failure2(added, `${client.name} mcp add`) };
-  return entry === "other" ? "replaced" : "added";
+  return entry2 === "other" ? "replaced" : "added";
 }
 async function unregisterMcp(run, env, client, shim) {
-  const entry = await mcpEntry(run, env, client, shim);
-  if (entry === "none")
+  const entry2 = await mcpEntry(run, env, client, shim);
+  if (entry2 === "none")
     return "absent";
-  if (entry === "other")
+  if (entry2 === "other")
     return "unchanged";
   const removed = await run(removeArgs(client), { env, timeoutMs: 30000 });
   return removed.code === 0 ? "removed" : { error: failure2(removed, `${client.name} mcp remove`) };
@@ -69683,8 +71256,8 @@ var MCP_NAME = "meet-assistant";
 var init_mcp3 = () => {};
 
 // src/install/install.ts
-import { appendFileSync as appendFileSync3, chmodSync as chmodSync5, cpSync, existsSync as existsSync25, mkdirSync as mkdirSync23, readFileSync as readFileSync28, renameSync as renameSync16, rmSync as rmSync18, statSync as statSync21 } from "fs";
-import { dirname as dirname16, isAbsolute as isAbsolute7, join as join43, resolve as resolve4 } from "path";
+import { appendFileSync as appendFileSync3, chmodSync as chmodSync5, cpSync, existsSync as existsSync27, mkdirSync as mkdirSync25, readFileSync as readFileSync28, renameSync as renameSync17, rmSync as rmSync22, statSync as statSync21 } from "fs";
+import { dirname as dirname17, isAbsolute as isAbsolute7, join as join48, resolve as resolve4 } from "path";
 function languageProblem(value) {
   return /^(ru|en)$/.test(value) ? null : `language must be ru or en, got "${value}"`;
 }
@@ -69733,7 +71306,7 @@ async function install(opts, deps) {
   if (serviceKind === "systemd" && !await systemdUserAvailable(seams.run)) {
     throw new InstallError("`systemctl --user` does not answer in this session (a container, WSL without systemd, or a su/sudo shell). " + "Run the installer in your desktop session, or pass --no-service and run `meet-assistant daemon` yourself.");
   }
-  mkdirSync23(paths.dataRoot, { recursive: true, mode: 448 });
+  mkdirSync25(paths.dataRoot, { recursive: true, mode: 448 });
   chmodSync5(paths.dataRoot, 448);
   return withLock(paths.locksDir, "install", "install", async () => {
     say(`Meet Assistant ${release.version} \u2192 ${paths.dataRoot}`);
@@ -69746,7 +71319,7 @@ async function install(opts, deps) {
     const record4 = previous.kind === "ok" ? previous.record : null;
     const active2 = readLink(paths.currentLink);
     const activeVersion2 = active2 === null ? null : active2.split("/").pop();
-    if (activeVersion2 !== null && isCompleteRelease(join43(paths.versionsDir, activeVersion2)) && !isMainBuild(activeVersion2) && !isMainBuild(release.version) && compareVersions(activeVersion2, release.version) > 0) {
+    if (activeVersion2 !== null && isCompleteRelease(join48(paths.versionsDir, activeVersion2)) && !isMainBuild(activeVersion2) && !isMainBuild(release.version) && compareVersions(activeVersion2, release.version) > 0) {
       throw new InstallError(`Meet Assistant ${activeVersion2} is installed, newer than this ${release.version}: ` + "run `meet-assistant install --repair`, or update your clone (git pull) and run ./install.sh again");
     }
     const updates = readUpdateState(paths.stateDir);
@@ -69815,7 +71388,7 @@ async function install(opts, deps) {
     say(`settings saved in ${cfg.configPath}`);
     step("Files");
     const versionDir = placeRelease(release, paths, deps, opts.channel, origin2);
-    const bootSource = existsSync25(join43(seams.releaseDir, BOOT_FILE)) ? join43(seams.releaseDir, BOOT_FILE) : join43(seams.releaseDir, "boot", "boot.js");
+    const bootSource = existsSync27(join48(seams.releaseDir, BOOT_FILE)) ? join48(seams.releaseDir, BOOT_FILE) : join48(seams.releaseDir, "boot", "boot.js");
     const boot = readFileSync28(bootSource, "utf8");
     if (readTextFile(paths.bootJs) !== boot)
       writeFileAtomic(paths.bootJs, boot, 420);
@@ -69855,7 +71428,7 @@ async function install(opts, deps) {
       backupsDir: paths.backupsDir,
       targetSchema: release.schemaVersion,
       label: `${activeVersion2 ?? "install"}-to-${release.version}`,
-      freeBytes: seams.freeBytes(dirname16(cfg.dbPath)),
+      freeBytes: seams.freeBytes(dirname17(cfg.dbPath)),
       now: deps.now(),
       log: say
     });
@@ -69865,7 +71438,7 @@ async function install(opts, deps) {
       say(`snapshot    ${snapped.snapshot} (the database before its schema upgrade)`);
     linkRuntimeBun(paths.runtimeDir, override ?? privateBunTarget(release.bun));
     say(`runtime     ${paths.runtimeBun} \u2192 ${readLink(paths.runtimeBun)}`);
-    symlinkAtomic(join43("versions", release.version), paths.currentLink);
+    symlinkAtomic(join48("versions", release.version), paths.currentLink);
     say(`release     ${versionDir}`);
     const shim = expectedShim(paths);
     if (readTextFile(paths.shimPath) !== shim)
@@ -69875,7 +71448,7 @@ async function install(opts, deps) {
     say(`database    ${cfg.dbPath}`);
     const buildId = buildIdFor(release.version, secret, port);
     fillExtension({
-      templateDir: join43(versionDir, "extension"),
+      templateDir: join48(versionDir, "extension"),
       outDir: extensionDir,
       token: secret,
       linkSecret: linkSecret(secret),
@@ -69924,9 +71497,9 @@ async function install(opts, deps) {
       const clients = [];
       const claudePath = cfg.claudePath.startsWith("/") ? cfg.claudePath : whichOn(cfg.claudePath, aiEnv.PATH);
       const codexPath = cfg.codexPath.startsWith("/") ? cfg.codexPath : whichOn(cfg.codexPath, aiEnv.PATH);
-      if (claudePath !== null && existsSync25(claudePath))
+      if (claudePath !== null && existsSync27(claudePath))
         clients.push({ name: "claude", path: claudePath });
-      if (codexPath !== null && existsSync25(codexPath))
+      if (codexPath !== null && existsSync27(codexPath))
         clients.push({ name: "codex", path: codexPath });
       if (clients.length === 0)
         say("Neither claude nor codex was found: add the MCP server later with `meet-assistant install --repair`.");
@@ -69968,7 +71541,7 @@ async function mirrorRepository(source2, paths, deps) {
     throw new InstallError(`--source ${clone2} is not a git clone`);
   const originUrl = await run(["git", "-C", clone2, "remote", "get-url", "origin"], { env, timeoutMs: 30000 });
   const origin2 = originUrl.code === 0 && originUrl.stdout.trim() !== "" ? originUrl.stdout.trim() : clone2;
-  if (!existsSync25(paths.repoGit)) {
+  if (!existsSync27(paths.repoGit)) {
     const cloned = await run(["git", "clone", "--bare", "--quiet", clone2, paths.repoGit], { env, timeoutMs: 300000 });
     if (cloned.code !== 0)
       throw new InstallError(failure2(cloned, "git clone --bare"));
@@ -70158,18 +71731,18 @@ async function chooseExtensionDir(opts, raw, cfg, paths, deps, record4) {
   return paths.defaultExtensionDir;
 }
 function placeRelease(release, paths, deps, channel, origin2) {
-  const dir = join43(paths.versionsDir, release.version);
+  const dir = join48(paths.versionsDir, release.version);
   const from = resolve4(deps.seams.releaseDir);
-  if (from !== resolve4(dir) && !(existsSync25(dir) && isCompleteRelease(dir) && readReleaseInfo(dir)?.version === release.version)) {
+  if (from !== resolve4(dir) && !(existsSync27(dir) && isCompleteRelease(dir) && readReleaseInfo(dir)?.version === release.version)) {
     const partial2 = `${dir}.partial`;
-    rmSync18(partial2, { recursive: true, force: true });
-    mkdirSync23(paths.versionsDir, { recursive: true, mode: 448 });
+    rmSync22(partial2, { recursive: true, force: true });
+    mkdirSync25(paths.versionsDir, { recursive: true, mode: 448 });
     cpSync(from, partial2, { recursive: true });
-    rmSync18(dir, { recursive: true, force: true });
-    renameSync16(partial2, dir);
+    rmSync22(dir, { recursive: true, force: true });
+    renameSync17(partial2, dir);
   }
-  if (!existsSync25(join43(dir, SOURCE_FILE))) {
-    writeJsonAtomic(join43(dir, SOURCE_FILE), { channel, ref: channel === "main" ? "master" : `v${release.version}`, commit: release.commit ?? null, origin: origin2 === null ? null : maskCredentials(origin2) }, 420);
+  if (!existsSync27(join48(dir, SOURCE_FILE))) {
+    writeJsonAtomic(join48(dir, SOURCE_FILE), { channel, ref: channel === "main" ? "master" : `v${release.version}`, commit: release.commit ?? null, origin: origin2 === null ? null : maskCredentials(origin2) }, 420);
   }
   return dir;
 }
@@ -70193,7 +71766,7 @@ async function confirmSwitch(deps, ask, paths, cfg, secret, what = "Switching ve
 function migrateDatabase(cfg) {
   if (cfg.dbPath === ":memory:")
     return;
-  mkdirSync23(dirname16(cfg.dbPath), { recursive: true, mode: 448 });
+  mkdirSync25(dirname17(cfg.dbPath), { recursive: true, mode: 448 });
   const db = openDb(cfg.dbPath);
   try {
     migrate(db, { log: () => {} });
@@ -70229,8 +71802,8 @@ async function installService(kind, paths, deps, address, reload) {
     io.out(`service     ${path} (unchanged; the running service was not restarted)`);
     return true;
   }
-  const unit = renderUnit(kind, { dataRoot: paths.dataRoot, bun: paths.runtimeBun, bootJs: paths.bootJs, serviceLog: join43(paths.logsDir, "service.out") });
-  mkdirSync23(paths.logsDir, { recursive: true, mode: 448 });
+  const unit = renderUnit(kind, { dataRoot: paths.dataRoot, bun: paths.runtimeBun, bootJs: paths.bootJs, serviceLog: join48(paths.logsDir, "service.out") });
+  mkdirSync25(paths.logsDir, { recursive: true, mode: 448 });
   writeFileAtomic(path, unit, 420);
   const service = { run: seams.run, uid: seams.uid, sleep: seams.sleep };
   if (kind === "launchd") {
@@ -70253,10 +71826,10 @@ async function installService(kind, paths, deps, address, reload) {
     await seams.sleep(500);
   }
   const state = await serviceState(kind, service, true);
-  const out = readTextFile(join43(paths.logsDir, "service.out"));
+  const out = readTextFile(join48(paths.logsDir, "service.out"));
   io.out(`The service did not answer within ${SERVICE_WAIT_MS / 1000} s (${describeServiceState(state)}).`);
   if (out !== null)
-    io.out(`Last lines of ${join43(paths.logsDir, "service.out")}:
+    io.out(`Last lines of ${join48(paths.logsDir, "service.out")}:
 ${out.trim().split(`
 `).slice(-10).join(`
 `)}`);
@@ -70267,14 +71840,14 @@ async function removeService(deps, record4) {
   const service = { run: deps.seams.run, uid: deps.seams.uid, sleep: deps.seams.sleep };
   for (const kind of ["launchd", "systemd"]) {
     const path = unitPath(kind, deps.home);
-    if (!existsSync25(path) && record4?.serviceKind !== kind)
+    if (!existsSync27(path) && record4?.serviceKind !== kind)
       continue;
     try {
       if (kind === "launchd")
         await launchdUnload(service);
       else
         await systemdUnload(service);
-      rmSync18(path, { force: true });
+      rmSync22(path, { force: true });
       if (kind === "systemd")
         await deps.seams.run(["systemctl", "--user", "daemon-reload"], { timeoutMs: 30000 });
       deps.io.out(`service     removed ${path} (--no-service)`);
@@ -70319,15 +71892,15 @@ async function chromeStep(deps, ask, extensionDir, buildId, address) {
 function rcFileFor(shell, home, platform) {
   const name = (shell ?? "").split("/").pop() ?? "";
   if (name === "fish")
-    return { file: join43(home, ".config", "fish", "conf.d", "meet-assistant.fish"), line: "fish_add_path -g $HOME/.local/bin" };
+    return { file: join48(home, ".config", "fish", "conf.d", "meet-assistant.fish"), line: "fish_add_path -g $HOME/.local/bin" };
   if (name === "zsh")
-    return { file: join43(home, ".zshrc"), line: 'export PATH="$HOME/.local/bin:$PATH"' };
+    return { file: join48(home, ".zshrc"), line: 'export PATH="$HOME/.local/bin:$PATH"' };
   if (name === "bash")
-    return { file: join43(home, platform === "darwin" ? ".bash_profile" : ".bashrc"), line: 'export PATH="$HOME/.local/bin:$PATH"' };
-  return { file: join43(home, ".profile"), line: 'export PATH="$HOME/.local/bin:$PATH"' };
+    return { file: join48(home, platform === "darwin" ? ".bash_profile" : ".bashrc"), line: 'export PATH="$HOME/.local/bin:$PATH"' };
+  return { file: join48(home, ".profile"), line: 'export PATH="$HOME/.local/bin:$PATH"' };
 }
 async function offerPath(opts, deps, ask, paths) {
-  const bin = dirname16(paths.shimPath);
+  const bin = dirname17(paths.shimPath);
   const onPath = (deps.env.PATH ?? "").split(":").some((dir) => resolve4(dir || ".") === bin);
   if (onPath || opts.addToPath === false)
     return;
@@ -70347,7 +71920,7 @@ ${bin} is not on your PATH. Add it in ${rc.file}? (y/N)`, { default: "n" });
 `) ? "" : `
 `;
   try {
-    mkdirSync23(dirname16(rc.file), { recursive: true });
+    mkdirSync25(dirname17(rc.file), { recursive: true });
     appendFileSync3(rc.file, `${separator}${PATH_MARKER}
 ${rc.line}
 `, { mode: 420 });
@@ -70360,7 +71933,7 @@ ${rc.line}
 }
 function summary(deps, record4, cfg, running, source2) {
   const { io } = deps;
-  const onPath = (deps.env.PATH ?? "").split(":").some((dir) => resolve4(dir || ".") === dirname16(record4.shimPath));
+  const onPath = (deps.env.PATH ?? "").split(":").some((dir) => resolve4(dir || ".") === dirname17(record4.shimPath));
   const command = onPath ? "meet-assistant" : record4.shimPath;
   io.out(`
 == Done`);
@@ -70678,7 +72251,7 @@ var init_retry = __esm(() => {
 });
 
 // src/cli/commands/rollback.ts
-import { existsSync as existsSync26 } from "fs";
+import { existsSync as existsSync28 } from "fs";
 function makeRollbackCommand(seams) {
   return {
     name: "rollback",
@@ -70686,7 +72259,7 @@ function makeRollbackCommand(seams) {
     summary: "go back to the previous release (works when the current one is broken)",
     async run(args, deps) {
       const paths = resolvePaths(deps.env, deps.home);
-      if (!existsSync26(paths.bootJs))
+      if (!existsSync28(paths.bootJs))
         throw new CliError(`Meet Assistant is not installed here (${paths.bootJs} is missing)`);
       const to = stringFlag(args, "to");
       const result = await seams.run([paths.runtimeBun, paths.bootJs, "rollback", ...to === undefined ? [] : ["--to", to]], { env: deps.env, timeoutMs: 120000 });
@@ -70978,7 +72551,7 @@ var init_summarize2 = __esm(() => {
   summarize2 = {
     name: "summarize",
     usage: "summarize [<call-id>] [--backlog] [--force [--yes] [--no-cap]] [--limit N] [--status]",
-    summary: "write AI notes for calls from the last 7 days that have none (--backlog: older ones too; <call-id>: retry one; " + "--force: rewrite notes that exist, for one call, or for every call with --backlog --yes, at most " + "ai_max_summaries_per_hour model runs an hour unless --no-cap)",
+    summary: "write per-recording AI notes for calls from the last 7 days that have none (--backlog: older ones too; <call-id>: retry one; " + "--force: rewrite notes that exist, for one call, or for every call with --backlog --yes, at most " + "ai_max_summaries_per_hour model runs an hour unless --no-cap)",
     booleanFlags: ["force", "status", "backlog", "yes", "no-cap"],
     async run(args, deps) {
       const cfg = commandConfig(deps);
@@ -71147,23 +72720,23 @@ var init_unhide = __esm(() => {
 });
 
 // src/install/uninstall.ts
-import { existsSync as existsSync27, readdirSync as readdirSync17, readFileSync as readFileSync29, rmSync as rmSync19, statSync as statSync22 } from "fs";
-import { join as join44 } from "path";
+import { existsSync as existsSync29, readdirSync as readdirSync18, readFileSync as readFileSync29, rmSync as rmSync23, statSync as statSync22 } from "fs";
+import { join as join49 } from "path";
 function audioWithoutTranscript(recordingsDir) {
   let names = [];
   try {
-    names = readdirSync17(recordingsDir);
+    names = readdirSync18(recordingsDir);
   } catch {
     return [];
   }
   return names.filter((name) => {
     if (!CALL_ID.test(name))
       return false;
-    const dir = join44(recordingsDir, name);
+    const dir = join49(recordingsDir, name);
     try {
       if (!statSync22(dir).isDirectory())
         return false;
-      const files = readdirSync17(dir);
+      const files = readdirSync18(dir);
       return files.some((file) => /\.(pcm|flac)$/.test(file)) && !files.includes("transcript.json");
     } catch {
       return false;
@@ -71184,9 +72757,9 @@ async function runUninstall(opts, deps) {
   const cfg = loadConfig({ env, home });
   const extensionDir = record4?.extensionDir ?? cfg.extensionDir ?? paths.defaultExtensionDir;
   const kinds = new Set([record4?.serviceKind ?? defaultServiceKind(seams.platform)]);
-  if (existsSync27(launchdPlistPath(home)))
+  if (existsSync29(launchdPlistPath(home)))
     kinds.add("launchd");
-  if (existsSync27(systemdUnitPath(home)))
+  if (existsSync29(systemdUnitPath(home)))
     kinds.add("systemd");
   kinds.delete("none");
   const ask = seams.interactive && !opts.yes;
@@ -71206,15 +72779,15 @@ async function runUninstall(opts, deps) {
     await seams.prompt("Press Enter when it is removed", { default: "" });
   const removed = [];
   const kept = [];
-  const problems = [];
+  const problems2 = [];
   const remove = (path) => {
-    if (!existsSync27(path))
+    if (!existsSync29(path))
       return;
     try {
-      rmSync19(path, { recursive: true, force: true });
+      rmSync23(path, { recursive: true, force: true });
       removed.push(path);
     } catch (error2) {
-      problems.push(`${path}: ${errorText(error2)}`);
+      problems2.push(`${path}: ${errorText(error2)}`);
     }
   };
   const locked = async () => {
@@ -71230,16 +72803,16 @@ async function runUninstall(opts, deps) {
           await seams.run(["systemctl", "--user", "daemon-reload"], { timeoutMs: 30000 });
         }
       } catch (error2) {
-        problems.push(`service (${kind}): ${errorText(error2)}`);
+        problems2.push(`service (${kind}): ${errorText(error2)}`);
       }
     }
     const aiEnv = { ...env, ...cfg.aiEnv };
     const clients = [];
     const claude = cfg.claudePath.startsWith("/") ? cfg.claudePath : whichOn(cfg.claudePath, aiEnv.PATH);
     const codex = cfg.codexPath.startsWith("/") ? cfg.codexPath : whichOn(cfg.codexPath, aiEnv.PATH);
-    if (claude !== null && existsSync27(claude))
+    if (claude !== null && existsSync29(claude))
       clients.push({ name: "claude", path: claude });
-    if (codex !== null && existsSync27(codex))
+    if (codex !== null && existsSync29(codex))
       clients.push({ name: "codex", path: codex });
     if (clients.length > 0) {
       let yes = opts.yes;
@@ -71255,13 +72828,13 @@ async function runUninstall(opts, deps) {
       remove(paths.shimPath);
     for (const path of [paths.currentLink, paths.versionsDir, paths.runtimeDir, paths.bootJs, paths.repoGit, paths.stateDir, paths.installJson])
       remove(path);
-    if (existsSync27(join44(extensionDir, EXTENSION_MARKER)))
+    if (existsSync29(join49(extensionDir, EXTENSION_MARKER)))
       remove(extensionDir);
-    else if (existsSync27(extensionDir))
+    else if (existsSync29(extensionDir))
       kept.push(`${extensionDir} (no ${EXTENSION_MARKER} marker: not deleted)`);
   };
   try {
-    if (existsSync27(paths.dataRoot))
+    if (existsSync29(paths.dataRoot))
       await withLock(paths.locksDir, "install", "uninstall", locked);
     else
       await locked();
@@ -71279,8 +72852,8 @@ async function runUninstall(opts, deps) {
     remove(paths.dataRoot);
     remove(paths.configDir);
     if (cfg.dbPath !== ":memory:" && !cfg.dbPath.startsWith(paths.dataRoot)) {
-      for (const suffix2 of ["", "-wal", "-shm"])
-        remove(`${cfg.dbPath}${suffix2}`);
+      for (const suffix of ["", "-wal", "-shm"])
+        remove(`${cfg.dbPath}${suffix}`);
     }
   } else {
     kept.push(`your calls and settings: ${paths.dataRoot} (database, recordings, logs, backups) and ${paths.configDir} (settings, keys, secret)`);
@@ -71289,12 +72862,12 @@ async function runUninstall(opts, deps) {
     io.out(`removed  ${path}`);
   for (const item of kept)
     io.out(`kept     ${item}`);
-  for (const problem of problems)
+  for (const problem of problems2)
     io.err(`problem  ${problem}`);
-  io.out(problems.length === 0 ? "Meet Assistant is uninstalled." : "Uninstalled, with the problems above.");
+  io.out(problems2.length === 0 ? "Meet Assistant is uninstalled." : "Uninstalled, with the problems above.");
   if (!opts.purge)
     io.out("To install again: ./install.sh from a clone (your calls and settings are picked up).");
-  return problems.length === 0 ? 0 : 1;
+  return problems2.length === 0 ? 0 : 1;
 }
 var init_uninstall = __esm(() => {
   init_shared();
@@ -71330,7 +72903,7 @@ var init_uninstall2 = __esm(() => {
 });
 
 // src/cli/commands/update.ts
-import { existsSync as existsSync28 } from "fs";
+import { existsSync as existsSync30 } from "fs";
 function describe2(outcome, current2) {
   switch (outcome.kind) {
     case "off":
@@ -71449,7 +73022,7 @@ async function activateWithoutService(seams, deps, paths, version3) {
     deps.io.err(`error: ${activated.error}`);
     return 1;
   }
-  if (!existsSync28(paths.bootJs)) {
+  if (!existsSync30(paths.bootJs)) {
     deps.io.err(`error: ${paths.bootJs} is missing: run ./install.sh again`);
     return 1;
   }
@@ -71460,10 +73033,10 @@ async function activateWithoutService(seams, deps, paths, version3) {
     deps.io.err(`error: ${version3} could not finish its setup; ${back.code === 0 ? "rolled back" : "rollback failed too: run meet-assistant rollback"}`);
     return 1;
   }
-  const activation = readActivation(paths.stateDir);
-  if (activation !== null && activation.to === version3) {
-    const unblocked = unblockVersions(paths.stateDir, [version3, ...activation.from === null ? [] : [activation.from]]);
-    writeActivation(paths.stateDir, { ...activation, confirmedAt: deps.now().toISOString(), ...unblocked.length > 0 ? { unblocked } : {} });
+  const activation2 = readActivation(paths.stateDir);
+  if (activation2 !== null && activation2.to === version3) {
+    const unblocked = unblockVersions(paths.stateDir, [version3, ...activation2.from === null ? [] : [activation2.from]]);
+    writeActivation(paths.stateDir, { ...activation2, confirmedAt: deps.now().toISOString(), ...unblocked.length > 0 ? { unblocked } : {} });
     patchUpdateState(paths.stateDir, settledNotes(readUpdateState(paths.stateDir), version3));
   }
   deps.io.out(`Switched to ${version3}.`);
@@ -71612,9 +73185,9 @@ var LOOPBACK_HOSTS2 = ["127.0.0.1", "localhost", "::1"];
 function bypassProxyForLoopback(env = process.env) {
   const entries = [];
   for (const name of ["NO_PROXY", "no_proxy"]) {
-    for (const entry of (env[name] ?? "").split(",").map((part) => part.trim())) {
-      if (entry !== "" && !entries.includes(entry))
-        entries.push(entry);
+    for (const entry2 of (env[name] ?? "").split(",").map((part) => part.trim())) {
+      if (entry2 !== "" && !entries.includes(entry2))
+        entries.push(entry2);
     }
   }
   for (const host of LOOPBACK_HOSTS2)

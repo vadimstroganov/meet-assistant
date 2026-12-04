@@ -5,6 +5,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-04
+
 ### Meetings
 - Rejoining the same Meet room within 20 minutes shows one meeting in Recent and on the meetings page. The shared transcript and the Markdown export mark each rejoin. Use **Split here**, **Merge with previous meeting**, or the live `merge_gap_minutes` setting to change the grouping.
 - A meeting with rejoins gets notes for the whole meeting, written within the same hourly AI budget as the notes of single recordings. Use **Write notes** for an older meeting and **Try again** after a failure.

@@ -1,6 +1,6 @@
 {
-  "version": "0.9.11",
-  "schemaVersion": 10,
+  "version": "0.10.0",
+  "schemaVersion": 12,
   "indexScheme": "v2-chunks+bullets+headline",
   "bun": "1.3.14"
 }

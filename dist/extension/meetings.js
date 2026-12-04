@@ -91,18 +91,35 @@ function callLanguage(value) {
   return LANGUAGES.find((l) => l.code === value)?.code ?? null;
 }
 var BLOCK_PAUSE_S = 30;
-function speakerBlocks(turns) {
+function speakerBlocks(turns, breaks = []) {
   const out = [];
+  let boundary = 0;
   for (const turn of turns) {
+    const afterBreak = boundary < breaks.length && breaks[boundary].at <= turn.startTime;
+    while (boundary < breaks.length && breaks[boundary].at <= turn.startTime)
+      boundary++;
     const kind = chatKind(turn.via);
     const last = out.at(-1);
-    if (last && kind === null && last.kind === null && last.speakerName === turn.speakerName && turn.startTime - last.endTime <= BLOCK_PAUSE_S) {
+    if (!afterBreak && last && kind === null && last.kind === null && last.speakerName === turn.speakerName && turn.startTime - last.endTime <= BLOCK_PAUSE_S) {
       last.turns.push(turn);
       last.endTime = Math.max(last.endTime, turn.endTime);
     } else
       out.push({ speakerName: turn.speakerName, startTime: turn.startTime, endTime: turn.endTime, kind, turns: [turn] });
   }
   return out;
+}
+function rejoinLabel(gap) {
+  if (gap <= 0)
+    return "Rejoined";
+  if (gap < 1)
+    return "Rejoined in under 1 sec";
+  if (gap < 60)
+    return `Rejoined after ${Math.floor(gap)} sec`;
+  const minutes = Math.floor(gap / 60);
+  if (minutes < 60)
+    return `Rejoined after ${minutes} min`;
+  const hours = `${Math.floor(minutes / 60)} hr`;
+  return `Rejoined after ${hours}${minutes % 60 ? ` ${minutes % 60} min` : ""}`;
 }
 
 // extension/ui/shared.ts
@@ -430,7 +447,7 @@ function notesRefreshDue(p, now) {
   const age = now - p.fetchedAt;
   if (p.notesState === "pending" || p.notesState === "updating")
     return age >= NOTES_POLL_MS;
-  if (p.notesState === "failed")
+  if (p.notesState === "failed" || p.notesState === "unwritten")
     return age >= FAILED_POLL_MS;
   if (p.notesState !== undefined || p.call.status !== "ready")
     return false;
@@ -548,9 +565,16 @@ function actionItems(items, now, lang) {
 function notesView(state, notes, opts = {}) {
   const now = opts.now ?? Date.now();
   const shown = shownNotes(state, notes);
-  if (state === "off")
-    return quiet("sleeping", "AI notes are off", ["Run ", command(STATUS_COMMAND), " to see how to turn them on."], "is-off");
+  if (state === "off" || state !== "ready" && opts.ai?.state === "off" && opts.requestGroupNotes) {
+    const message = opts.ai?.state === "off" && opts.ai.message;
+    return quiet("sleeping", "AI notes are off", message ? [sentence(message)] : ["Run ", command(STATUS_COMMAND), " to see how to turn them on."], "is-off");
+  }
+  if (state === "unwritten" && opts.requestGroupNotes) {
+    return h("section", { class: "notes-state", "aria-label": "Notes" }, h("div", {}, h("h2", {}, "Whole-meeting notes haven't been written"), opts.requestGroupNotes("Write notes")));
+  }
   if (state === "failed") {
+    if (opts.requestGroupNotes)
+      return quiet("unplugged", "Couldn't write notes for this meeting", [opts.error ? sentence(opts.error) : "The transcript is below."], "is-failed", opts.requestGroupNotes("Try again"));
     return quiet("unplugged", "Couldn't write notes for this call", opts.dbId ? ["The transcript is below. To try again, run ", command(`meet-assistant summarize ${opts.dbId}`), "."] : ["The transcript is below. Run ", command(STATUS_COMMAND), " to see why."], "is-failed");
   }
   if ((state === "pending" || state === "updating") && shown === null) {
@@ -576,6 +600,8 @@ var selected = null;
 var detail = null;
 var detailAt = 0;
 var detailFor = null;
+var detailRequest = 0;
+var callsRequest = 0;
 var detailError = null;
 var listQuery = "";
 var textQuery = "";
@@ -588,7 +614,10 @@ var listSearch = document.getElementById("list-search");
 var versionEl = document.getElementById("version");
 document.getElementById("list-search-icon").append(icon("search"));
 async function loadCalls() {
+  const request = ++callsRequest;
   const reply = await ask({ ui: "calls", limit: 200 });
+  if (request !== callsRequest)
+    return;
   offline = !reply.ok && reply.error === "offline";
   if (reply.ok)
     calls = reply.data;
@@ -601,10 +630,12 @@ async function loadStatus() {
     status = reply.data.status ?? null;
 }
 async function loadDetail(id) {
+  const request = ++detailRequest;
   detailFor = id;
+  detailAt = Date.now();
   detailError = null;
   const reply = await ask({ ui: "call", id });
-  if (detailFor !== id)
+  if (request !== detailRequest || selected !== id)
     return;
   detailAt = Date.now();
   if (reply.ok)
@@ -615,10 +646,14 @@ async function loadDetail(id) {
   }
 }
 var readySeen = new Map;
+var includesRecording = (c, id) => id !== null && (c.id === id || c.parts?.includes(id) === true);
+var listedSelection = () => calls?.find((c) => includesRecording(c, selected));
 function detailDue(now) {
   if (detail === null || selected === null || detailFor !== selected)
     return false;
-  const call = calls?.find((c) => c.id === selected) ?? detail.summary;
+  const call = listedSelection() ?? detail.summary;
+  if (call.status === "processing" && now - detailAt >= 5000)
+    return true;
   return notesRefreshDue({ notesState: detail.notesState, call, readyAt: readySeen.get(call.id), fetchedAt: detailAt, service: status }, now);
 }
 function selectFromHash() {
@@ -661,11 +696,11 @@ function renderList() {
       day = label;
       nodes.push(h("h2", { class: "group-title" }, label));
     }
-    const sub = [clock(c.startedAt), durationLabel(c.durationMs)].filter(Boolean).join(" · ");
+    const sub = [clock(c.startedAt), durationLabel(c.durationMs), c.parts && plural(c.parts.length, "recording", "recordings")].filter(Boolean).join(" · ");
     nodes.push(h("button", {
       class: "item",
       type: "button",
-      "aria-current": c.id === selected ? "true" : "false",
+      "aria-current": includesRecording(c, selected) ? "true" : "false",
       title: c.title,
       onclick: () => {
         location.hash = encodeURIComponent(c.id);
@@ -682,9 +717,15 @@ function retryButton() {
 }
 var SERVICE_DOWN = "Recording service isn't responding";
 function metaLine(s, t) {
-  const dur = t !== null ? durationLabel(t.duration * 60000) : durationLabel(s.durationMs);
-  return [capitalize(whenLabel(s.startedAt)), dur].filter(Boolean).join(" · ");
+  const dur = t !== null && !s.parts ? durationLabel(t.duration * 60000) : durationLabel(s.durationMs);
+  return [capitalize(whenLabel(s.startedAt)), dur, s.parts && plural(s.parts.length, "recording", "recordings")].filter(Boolean).join(" · ");
 }
+var actionTarget = (s) => ({
+  id: s.id,
+  startedAt: s.startedAt,
+  ...s.guard && { guard: s.guard }
+});
+var canChange = (s) => !s.parts || !!s.guard;
 var callLang = (s, t) => callLanguage(t?.language) ?? callLanguage(listedLanguage(s)) ?? (t !== null ? DEFAULT_LANGUAGE : defaultLanguageOf(status));
 function renderHead(s, t, pose) {
   const titleRow = h("div", { class: "title-row" });
@@ -701,7 +742,7 @@ function renderHead(s, t, pose) {
         render();
         return;
       }
-      ask({ ui: "rename", id: s.id, title }).then((reply) => {
+      ask({ ui: "rename", ...actionTarget(s), title }).then((reply) => {
         if (reply.ok) {
           if (detail && detail.summary.id === s.id) {
             detail.summary = reply.data;
@@ -711,8 +752,11 @@ function renderHead(s, t, pose) {
           if (calls)
             calls = calls.map((c) => c.id === s.id ? reply.data : c);
           toast("Meeting renamed");
+        } else if (reply.error === "changed") {
+          toast("The meeting changed. Check its recordings and try again.");
+          refresh(true);
         } else
-          toast(reply.error === "offline" ? "Couldn't rename: the service isn't responding" : "Couldn't rename the meeting");
+          toast(reply.reason ?? (reply.error === "offline" ? "Couldn't rename: the service isn't responding" : "Couldn't rename the meeting"));
         render();
       });
     };
@@ -731,15 +775,15 @@ function renderHead(s, t, pose) {
       input.select();
     });
   } else {
-    titleRow.append(h("h1", { class: "title" }, t?.title ?? s.title, h("button", { class: "icon-btn title-edit", type: "button", "aria-label": "Rename meeting", title: "Rename", onclick: () => {
+    titleRow.append(h("h1", { class: "title" }, t?.title ?? s.title, canChange(s) ? h("button", { class: "icon-btn title-edit", type: "button", "aria-label": "Rename meeting", title: "Rename", onclick: () => {
       editing = true;
       render();
-    } }, icon("pencil"))));
+    } }, icon("pencil")) : null));
     const more = moreMenu(s);
     if (more !== null)
       titleRow.append(more);
   }
-  return h("header", { class: "head" }, pose && mascot(pose, "head-mascot"), titleRow, h("p", { class: "meta" }, metaLine(s, t), languageTag(t !== null ? callLang(s, t) : listedLanguage(s), defaultLanguageOf(status))));
+  return h("header", { class: "head" }, pose && mascot(pose, "head-mascot"), titleRow, editing && s.parts ? h("p", { class: "meta" }, "The meeting uses the title of its first recording.") : null, h("p", { class: "meta" }, metaLine(s, t), languageTag(t !== null ? callLang(s, t) : listedLanguage(s), defaultLanguageOf(status))));
 }
 function highlight(text, query) {
   if (!query)
@@ -766,8 +810,14 @@ function plainText(s, t) {
   const notes = notesOf(detail?.summary.id === s.id ? detail : null);
   if (notes !== null)
     lines.push(notesText(notes), "Transcript");
-  for (const b of speakerBlocks(t.turns))
-    lines.push(`${speakerLabel(b.speakerName, b.kind)} (${offset(b.startTime)}): ${oneLine(b.turns.map((x) => x.text).join(" "))}`, "");
+  const breaks = rejoinBreaks(s);
+  const marks = breaks.map((b) => ({ at: b.at, line: `${offset(b.at)} · ${rejoinLabel(b.gap)}` }));
+  const blocks = speakerBlocks(t.turns, breaks).map((b) => ({
+    at: b.startTime,
+    line: `${speakerLabel(b.speakerName, b.kind)} (${offset(b.startTime)}): ${oneLine(b.turns.map((x) => x.text).join(" "))}`
+  }));
+  for (const row of [...marks, ...blocks].sort((a, b) => a.at - b.at))
+    lines.push(row.line, "");
   return lines.join(`
 `).trimEnd() + `
 `;
@@ -788,7 +838,7 @@ async function downloadMarkdown(s, t) {
   }
   const date = new Date(s.startedAt).toISOString().slice(0, 10);
   const safe = t.title.replace(/[\\/:*?"<>|]+/gu, " ").replace(/\s+/gu, " ").trim().slice(0, 80) || "meeting";
-  const markdown = withNotes(reply.data, notesOf(detail?.summary.id === s.id ? detail : null));
+  const markdown = s.parts || status?.mergeGapMinutes !== undefined ? reply.data : withNotes(reply.data, notesOf(detail?.summary.id === s.id ? detail : null));
   const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
   const a = h("a", { href: url, download: `${date} ${safe}.md` });
   document.body.append(a);
@@ -798,25 +848,77 @@ async function downloadMarkdown(s, t) {
 }
 var LATE_TEXT = "this part's audio arrived after the transcript was made and isn't in it";
 var lateAudio = (s) => detail?.summary.id === s.id ? detail.lateAudio ?? [] : [];
+var rejoinBreaks = (s) => detail?.summary.id === s.id ? detail.breaks ?? [] : [];
+function requestNotesButton(s, label) {
+  const button = h("button", { class: "inline-link", type: "button" }, label);
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    const reply = await ask({ ui: "notes", ...actionTarget(s) });
+    if (!reply.ok)
+      toast(reply.reason ?? (reply.error === "changed" ? "The meeting changed. Check its recordings and try again." : reply.error === "offline" ? "The recording service isn't responding." : "Couldn't request notes for this meeting."));
+    if (includesRecording(s, selected))
+      await refresh(true);
+    button.disabled = false;
+  });
+  return button;
+}
+async function changeGroup(s, button, action, id, previousId) {
+  const before = selected;
+  button.disabled = true;
+  const reply = await ask({ ui: "group", id, action, previousId, guard: s.guard, ...action === "merge" && { previousGuard: s.mergePreviousGuard } });
+  button.disabled = false;
+  if (selected !== before)
+    return;
+  if (!reply.ok) {
+    toast(reply.reason ?? (reply.error === "offline" ? "The recording service isn't responding." : "Couldn't change this meeting. Check its recordings and try again."));
+    await refresh(true);
+    return;
+  }
+  await loadCalls();
+  if (selected !== before)
+    return;
+  const next = reply.data.id;
+  if (selected === next)
+    await refresh(true);
+  else {
+    history.replaceState(null, "", `#${encodeURIComponent(next)}`);
+    selectFromHash();
+  }
+}
+function rejoinRow(s, boundary, index) {
+  const previous = s.parts?.[index];
+  const later = s.parts?.[index + 1];
+  const split = previous && later && canChange(s) ? h("button", { class: "inline-link", type: "button" }, "Split here") : null;
+  if (previous && later && split)
+    split.addEventListener("click", () => void changeGroup(s, split, "split", later, previous));
+  return h("li", { class: "rejoin-row", lang: "en" }, h("span", { class: "turn-time" }, offset(boundary.at)), rejoinLabel(boundary.gap), split);
+}
 function renderTranscript(s, t) {
   const people = h("div", { class: "people" }, ...t.participants.map((p) => h("span", { class: "person" }, avatar(p.name), p.name)));
   const actions = h("div", { class: "actions" }, h("button", { class: "btn btn-primary", type: "button", onclick: () => void copyText(s, t) }, icon("copy"), "Copy text"), h("button", { class: "btn btn-outline", type: "button", onclick: () => void downloadMarkdown(s, t) }, icon("download"), "Download .md"));
   const search = h("input", { type: "search", placeholder: "Search transcript", "aria-label": "Search transcript", value: textQuery, autocomplete: "off" });
   const count = h("span", { class: "count", "aria-live": "polite" });
   const turns = h("ol", { class: "turns", lang: callLang(s, t) });
-  const notes = detail?.summary.id === s.id ? notesView(detail.notesState, detail.notes, { ai: status?.ai, dbId: detail.dbId, checkNow }) : null;
+  const notes = detail?.summary.id === s.id ? notesView(detail.notesState, detail.notes, {
+    ai: status?.ai,
+    dbId: s.parts ? undefined : detail.dbId,
+    error: detail.notesError,
+    checkNow,
+    requestGroupNotes: s.parts && canChange(s) ? (label) => requestNotesButton(s, label) : undefined
+  }) : null;
   const gaps = [
     ...(t.gaps ?? []).map((g) => ({ startTime: g.startTime, endTime: g.endTime, text: "this part couldn't be transcribed" })),
     ...lateAudio(s).map((g) => ({ startTime: g.startTime, endTime: g.endTime, text: LATE_TEXT }))
-  ].sort((a, b) => a.startTime - b.startTime);
+  ];
+  const breaks = rejoinBreaks(s);
   const fill = () => {
     const q = textQuery.trim();
     let hits = 0;
-    const rows = [];
-    let g = 0;
-    for (const block of speakerBlocks(t.turns)) {
-      while (g < gaps.length && gaps[g].startTime <= block.startTime)
-        rows.push(gapRow(gaps[g++]));
+    const rows = [
+      ...breaks.map((b, i) => ({ at: b.at, node: rejoinRow(s, b, i) })),
+      ...gaps.map((g) => ({ at: g.startTime, node: gapRow(g) }))
+    ];
+    for (const block of speakerBlocks(t.turns, breaks)) {
       let n = 0;
       const pieces = block.turns.flatMap((turn, i) => {
         const parts = highlight(turn.text, q);
@@ -825,11 +927,10 @@ function renderTranscript(s, t) {
       });
       hits += n;
       const label = chatLabel(block.kind);
-      rows.push(h("li", { class: `turn${label === null ? "" : " is-chat"}${q && n === 0 ? " is-dim" : ""}` }, avatar(block.speakerName), h("div", {}, h("div", { class: "turn-head" }, h("span", { class: "turn-name" }, block.speakerName), ...label === null ? [] : [h("span", { class: "turn-kind" }, label)], h("span", { class: "turn-time" }, offset(block.startTime))), h("p", { class: "turn-text" }, ...pieces))));
+      const node = h("li", { class: `turn${label === null ? "" : " is-chat"}${q && n === 0 ? " is-dim" : ""}` }, avatar(block.speakerName), h("div", {}, h("div", { class: "turn-head" }, h("span", { class: "turn-name" }, block.speakerName), ...label === null ? [] : [h("span", { class: "turn-kind" }, label)], h("span", { class: "turn-time" }, offset(block.startTime))), h("p", { class: "turn-text" }, ...pieces)));
+      rows.push({ at: block.startTime, node });
     }
-    while (g < gaps.length)
-      rows.push(gapRow(gaps[g++]));
-    turns.replaceChildren(...rows);
+    turns.replaceChildren(...rows.sort((a, b) => a.at - b.at).map((row) => row.node));
     count.textContent = q ? hits === 0 ? "No matches" : plural(hits, "match", "matches") : "";
     matchIndex = -1;
   };
@@ -847,7 +948,7 @@ function renderTranscript(s, t) {
     marks[matchIndex].scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
   });
   fill();
-  return h("div", {}, h("div", { class: "bar2" }, people, actions), hiddenNote(detail?.summary.id === s.id ? detail : null), notes, h("div", { class: "tools" }, h("h2", {}, "Transcript"), count, h("label", { class: "search" }, icon("search"), search)), t.turns.length === 0 && gaps.length === 0 ? state("sleeping", "The transcript is empty", "No speech was recognized.") : turns);
+  return h("div", {}, h("div", { class: "bar2" }, people, actions), hiddenNote(detail?.summary.id === s.id ? detail : null), notes, h("div", { class: "tools" }, h("h2", {}, "Transcript"), count, h("label", { class: "search" }, icon("search"), search)), t.turns.length === 0 && gaps.length === 0 && breaks.length === 0 ? state("sleeping", "The transcript is empty", "No speech was recognized.") : turns);
 }
 function hiddenNote(d) {
   if (d === null || !d.hidden)
@@ -873,7 +974,7 @@ function renderMain() {
     main.replaceChildren(inner(calls.length === 0 ? state("hello", "No meetings yet", "Join a call in Google Meet and recording starts on its own. The transcript shows up here a few minutes after the call ends.", [], "empty-page") : state("hello", "Pick a meeting", "Every recorded call is in the list on the left.", [], "empty-page")));
     return;
   }
-  const fromList = calls.find((c) => c.id === selected) ?? null;
+  const fromList = listedSelection() ?? null;
   const summary = fromList ?? detail?.summary ?? null;
   if (detailError === "not_found" && fromList === null) {
     main.replaceChildren(inner(state("unplugged", "Meeting not found", "Its recording may have been deleted.", [
@@ -899,10 +1000,13 @@ function renderMain() {
       body = state("writing", "Preparing the transcript", "This usually takes a few minutes.");
       break;
     case "retrying":
-      body = state("unplugged", "The first attempt didn't work", s.nextAttemptAt ? `Will retry ${whenLabel(s.nextAttemptAt)}.` : "Will retry a little later.", [s.error ? h("p", { class: "err" }, s.error) : null, h("p", { class: "aside" }, "Don't need this call? Delete it, and the service stops trying."), deleteButton(s)]);
+      body = state("unplugged", "The first attempt didn't work", s.nextAttemptAt ? `Will retry ${whenLabel(s.nextAttemptAt)}.` : "Will retry a little later.", [s.error ? h("p", { class: "err" }, s.error) : null, deletable(s) ? h("p", { class: "aside" }, "Don't need this call? Delete it, and the service stops trying.") : null, deletable(s) ? deleteButton(s) : null]);
       break;
     case "failed":
-      body = state("unplugged", "Couldn't prepare the transcript", "The call's audio is saved and won't be deleted automatically.", [s.error ? h("p", { class: "err" }, s.error) : null, deleteButton(s)]);
+      body = s.parts && t ? state("unplugged", "Some recordings couldn't be transcribed", "The available transcript is below.", [
+        s.error ? h("p", { class: "err" }, s.error) : null,
+        deletable(s) ? deleteButton(s) : null
+      ]) : state("unplugged", "Couldn't prepare the transcript", "The call's audio is saved and won't be deleted automatically.", [s.error ? h("p", { class: "err" }, s.error) : null, deletable(s) ? deleteButton(s) : null]);
       break;
     case "empty":
       body = lateAudio(s).length > 0 ? state("sleeping", "No speech in the transcript", "Some of the call's audio arrived after the transcript was made and isn't in it.") : state("sleeping", "No speech in this call", "The recording ran, but nobody said anything.");
@@ -915,13 +1019,20 @@ function renderMain() {
         pose = "ready";
       }
   }
+  const breaks = rejoinBreaks(s);
+  if (s.parts && s.status !== "ready") {
+    if (t)
+      body = h("div", {}, body, renderTranscript(s, t));
+    else if (breaks.length)
+      body = h("div", {}, body, h("ol", { class: "turns" }, ...breaks.map((b, i) => rejoinRow(s, b, i))));
+  }
   const onTrigger = main.querySelector(".more-btn") === document.activeElement;
-  const inMenu = main.querySelector(".more .menu")?.contains(document.activeElement) === true;
+  const focusedItem = moreItems().find((item2) => item2 === document.activeElement)?.textContent;
   main.replaceChildren(inner(renderHead(s, t, pose), body));
-  const item = moreOpen === s.id ? moreItems()[0] : undefined;
-  if (onTrigger || inMenu && item === undefined)
+  const item = moreOpen === s.id && focusedItem ? moreItems().find((button) => button.textContent === focusedItem) : undefined;
+  if (onTrigger || focusedItem && !item)
     main.querySelector(".more-btn")?.focus();
-  else if (inMenu)
+  else
     item?.focus();
 }
 function skeleton(bodyOnly = false) {
@@ -949,7 +1060,8 @@ function setMore(id, focus) {
     (id === null ? trigger : moreItems()[0])?.focus();
 }
 function moreMenu(s) {
-  if (!deletable(s))
+  const previous = canChange(s) && s.guard && s.mergePreviousGuard ? s.mergePrevious : undefined;
+  if (!deletable(s) && !previous)
     return null;
   const open = moreOpen === s.id;
   const trigger = h("button", {
@@ -962,7 +1074,13 @@ function moreMenu(s) {
     "aria-controls": "more-menu"
   }, icon("dots"));
   const remove = h("button", { class: "menu-item is-danger", type: "button", role: "menuitem", tabindex: "-1" }, icon("trash"), "Delete meeting");
-  const menu = h("div", { class: "menu", id: "more-menu", role: "menu", "aria-label": "More actions", hidden: !open }, remove);
+  const merge = previous ? h("button", { class: "menu-item", type: "button", role: "menuitem", tabindex: "-1" }, "Merge with previous meeting") : null;
+  if (merge && previous)
+    merge.addEventListener("click", () => {
+      setMore(null, true);
+      changeGroup(s, merge, "merge", s.id, previous);
+    });
+  const menu = h("div", { class: "menu", id: "more-menu", role: "menu", "aria-label": "More actions", hidden: !open }, merge, deletable(s) ? remove : null);
   const wrap = h("div", { class: "more" }, trigger, menu);
   trigger.addEventListener("click", () => setMore(moreOpen === s.id ? null : s.id, true));
   wrap.addEventListener("keydown", (e) => {
@@ -995,11 +1113,13 @@ function moreMenu(s) {
   });
   return wrap;
 }
-var deletable = (s) => s.status === "ready" || s.status === "empty" || s.status === "failed" || s.status === "retrying";
+var deletable = (s) => canChange(s) && (s.status === "ready" || s.status === "empty" || s.status === "failed" || s.status === "retrying");
 function deleteButton(s) {
   return h("button", { class: "btn btn-outline", type: "button", onclick: () => confirmDelete(s) }, icon("trash"), "Delete meeting");
 }
 function deleteWhat(s) {
+  if (s.parts)
+    return `All ${s.parts.length} recordings and any transcripts and notes are removed from this computer. This can't be undone.`;
   if (s.status === "ready")
     return "Its recording, transcript and notes are removed from this computer. This can't be undone.";
   if (s.status === "retrying")
@@ -1023,8 +1143,18 @@ async function goneAfterNotFound(s) {
     return check.error === "not_found" ? true : check.error;
   return check.data.summary.startedAt === s.startedAt ? "unsupported" : "changed";
 }
-function confirmDelete(s) {
-  const error = h("p", { class: "err", role: "alert", hidden: true });
+async function refreshedMembership(s) {
+  await refresh(true);
+  if (offline)
+    return;
+  const ids = s.parts ?? [s.id];
+  const updated = ids.map((id) => calls?.find((c) => includesRecording(c, id))).find(Boolean);
+  if (!updated || updated.id === s.id && updated.startedAt === s.startedAt && updated.guard?.digest === s.guard?.digest && updated.guard?.count === s.guard?.count)
+    return;
+  return updated;
+}
+function confirmDelete(s, changed = false) {
+  const error = h("p", { class: "err", role: "alert", hidden: !changed }, changed ? "The meeting changed. Review the current recordings." : null);
   const cancel = h("button", { class: "btn btn-outline", type: "button", autofocus: true }, "Cancel");
   const remove = h("button", { class: "btn btn-danger", type: "button" }, icon("trash"), "Delete meeting");
   const dialog = h("dialog", { class: "confirm", "aria-labelledby": "confirm-title", "aria-describedby": "confirm-what" }, h("h2", { id: "confirm-title" }, "Delete this meeting?"), h("p", { class: "confirm-name" }, s.title), h("p", { id: "confirm-what" }, deleteWhat(s)), error, h("div", { class: "confirm-actions" }, cancel, remove));
@@ -1039,30 +1169,39 @@ function confirmDelete(s) {
     busy = true;
     cancel.disabled = remove.disabled = true;
     remove.replaceChildren(icon("spinner", "spin"), "Deleting");
-    ask({ ui: "delete", id: s.id, startedAt: s.startedAt }).then(async (reply) => {
-      const outcome = reply.ok ? true : reply.error === "not_found" ? await goneAfterNotFound(s) : reply.error;
+    ask({ ui: "delete", ...actionTarget(s) }).then(async (reply) => {
+      const outcome = reply.ok ? true : reply.error === "not_found" ? s.guard || s.parts ? "changed" : await goneAfterNotFound(s) : reply.error;
       busy = false;
       if (outcome === true) {
         dialog.close();
-        deleted(s.id);
+        deleted(s);
         toast("Meeting deleted");
         return;
       }
-      error.textContent = deleteError(outcome);
+      error.textContent = (reply.ok ? undefined : reply.reason) ?? deleteError(outcome);
       error.hidden = false;
-      cancel.disabled = remove.disabled = false;
+      cancel.disabled = false;
+      remove.disabled = outcome === "changed";
       remove.replaceChildren(icon("trash"), "Delete meeting");
+      if (outcome === "changed") {
+        const updated = await refreshedMembership(s);
+        if (dialog.isConnected && dialog.open && updated && deletable(updated)) {
+          dialog.close();
+          confirmDelete(updated, true);
+        }
+      }
     });
   });
   document.body.append(dialog);
   dialog.showModal();
 }
-function deleted(id) {
+function deleted(s) {
+  const { id } = s;
   const shown = calls?.filter(matchesList) ?? [];
   const at = shown.findIndex((c) => c.id === id);
   if (calls)
     calls = calls.filter((c) => c.id !== id);
-  if (selected !== id) {
+  if (!includesRecording(s, selected)) {
     render();
     return;
   }
@@ -1092,26 +1231,31 @@ function render() {
     selected,
     detailFor,
     detail?.summary,
-    detail ? detail.transcript?.turns.length : null,
+    detail?.transcript?.turns.length,
     detail?.notesState,
+    detail?.notesError,
     detail?.notes,
     detail?.hidden,
+    detail?.breaks,
+    detail?.lateAudio,
     detailError,
-    calls?.find((c) => c.id === selected),
+    listedSelection(),
     offline,
     editing,
     calls === null,
     status?.language,
-    status?.ai
+    status?.ai,
+    status?.mergeGapMinutes,
+    status?.meetingGuards
   ]);
   if (key === lastKey)
     return;
   lastKey = key;
   renderMain();
 }
-var shape = (c) => c === undefined ? "" : JSON.stringify([c.status, c.title, c.turns, c.part, c.startedAt, c.nextAttemptAt]);
+var shape = (c) => c === undefined ? "" : JSON.stringify([c.id, c.status, c.title, c.turns, c.part, c.parts, c.guard, c.mergePrevious, c.mergePreviousGuard, c.startedAt, c.endedAt, c.nextAttemptAt]);
 async function refresh(force = false) {
-  const prev = calls?.find((c) => c.id === selected);
+  const prev = listedSelection();
   const before = shape(prev);
   await Promise.all([loadCalls(), loadStatus()]);
   if (selected === null && calls && calls.length > 0 && !location.hash) {
@@ -1119,8 +1263,8 @@ async function refresh(force = false) {
     selectFromHash();
     return;
   }
-  const now = calls?.find((c) => c.id === selected);
-  if (prev !== undefined && now !== undefined && now.startedAt !== prev.startedAt) {
+  const now = listedSelection();
+  if (prev?.id === selected && now !== undefined && now.startedAt !== prev.startedAt) {
     const moved = calls.find((c) => c.id.startsWith(`${prev.id}~`) && c.startedAt === prev.startedAt);
     if (moved) {
       history.replaceState(null, "", `#${encodeURIComponent(moved.id)}`);
@@ -1129,8 +1273,9 @@ async function refresh(force = false) {
     }
   }
   const after = shape(now);
-  if (now !== undefined && now.status === "ready" && prev !== undefined && prev.status !== "ready")
+  if (now?.status === "ready" && prev !== undefined && prev.status !== "ready") {
     readySeen.set(now.id, Date.now());
+  }
   const stale = before !== "" && after !== before || detailError === "offline" || detailDue(Date.now());
   if (selected !== null && (force || stale))
     await loadDetail(selected);

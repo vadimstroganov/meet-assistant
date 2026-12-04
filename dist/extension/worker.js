@@ -17,8 +17,13 @@
     aiResume: "/v2/ai/resume",
     sttRetry: "/v2/stt/retry",
     configReload: "/v2/config/reload",
-    storeRetry: "/v2/store/retry"
+    storeRetry: "/v2/store/retry",
+    callGroup: "/v2/group",
+    callNotes: "/v2/notes"
   };
+  var GUARDED_PREFIX = "/v2/guarded/";
+  var V2_PREFIX = "/v2/";
+  var guardedRoute = (path) => GUARDED_PREFIX + path.slice(V2_PREFIX.length);
   var callPath = (id, action) => `${ROUTES.calls}/${encodeURIComponent(id)}${action === undefined ? "" : `/${action}`}`;
   // extension/src/shared.ts
   var START_COMMAND = "meet-assistant start";
@@ -40,6 +45,12 @@
   function callLanguage(value) {
     return LANGUAGES.find((l) => l.code === value)?.code ?? null;
   }
+  function validMembershipGuard(value) {
+    if (typeof value !== "object" || value === null)
+      return false;
+    const { count, digest } = value;
+    return typeof count === "number" && Number.isSafeInteger(count) && count > 0 && typeof digest === "string" && /^[a-f0-9]{64}$/u.test(digest);
+  }
 
   // extension/src/notify.ts
   var TERMINAL = new Set(["ready", "failed", "empty"]);
@@ -58,15 +69,25 @@
   function diffCalls(seen, calls, now) {
     const next = { primedAt: seen?.primedAt ?? now, calls: { ...seen?.calls } };
     const notify = [];
+    const covered = new Map;
+    for (const before of Object.values(seen?.calls ?? {})) {
+      if (!before.covered)
+        continue;
+      for (const id of before.covered.parts)
+        covered.set(id, Math.max(before.covered.through, covered.get(id) ?? 0));
+    }
     for (const c of calls) {
-      const key = callKey(c);
+      const pagePart = callKey(c);
+      const previously = next.calls[pagePart];
+      const key = previously && previously.at !== c.startedAt ? `${pagePart}@${c.startedAt}` : pagePart;
       const before = seen?.calls[key];
-      next.calls[key] = { status: c.status, at: c.startedAt };
-      if (seen === null || !TERMINAL.has(c.status))
-        continue;
-      if (before !== undefined ? TERMINAL.has(before.status) : (c.endedAt ?? c.startedAt) < seen.primedAt)
-        continue;
-      if (c.status === "empty" && !((c.durationMs ?? 0) >= EMPTY_WORTH_MS && c.participants.length > 0))
+      const end = c.endedAt ?? c.startedAt;
+      const terminal = TERMINAL.has(c.status) && (c.status !== "empty" || (c.durationMs ?? 0) >= EMPTY_WORTH_MS && c.participants.length > 0);
+      const wasFinal = before !== undefined && before.at === c.startedAt && (before.final ?? TERMINAL.has(before.status));
+      const wasCovered = (covered.get(c.id) ?? -Infinity) >= end;
+      const coverage = terminal && c.parts ? { parts: c.parts, through: end } : before?.covered;
+      next.calls[key] = { status: c.status, at: c.startedAt, final: terminal || wasFinal || wasCovered, ...coverage && { covered: coverage } };
+      if (seen === null || !terminal || wasFinal || wasCovered || before === undefined && end < seen.primedAt)
         continue;
       notify.push(c);
     }
@@ -84,9 +105,11 @@
     const id = `call:${c.id}`;
     const title = `“${c.title}”`;
     const length = duration(c.durationMs);
-    const named = length === null ? title : `${title}, ${length}`;
+    const named = [title, length, c.parts && `${c.parts.length} recordings`].filter(Boolean).join(", ");
     if (c.status === "ready")
       return { id, title: "Transcript ready", message: named };
+    if (c.status === "failed" && c.parts && c.turns > 0)
+      return { id, title: "Some recordings couldn't be transcribed", message: named };
     if (c.status === "failed")
       return { id, title: "Couldn't prepare the transcript", message: `${title}. The audio is saved and won't be deleted automatically.` };
     return { id, title: "No speech found in the call", message: `${named}. If people were talking, their audio didn't reach the recorder.` };
@@ -352,6 +375,15 @@
       verifiedUntil = 0;
       return failure("offline");
     }
+    const guarded = path.startsWith(GUARDED_PREFIX);
+    if (guarded && response.status === 404)
+      return failure("changed");
+    const jsonError = response.headers.get("content-type")?.includes("application/json");
+    if (!response.ok && (guarded || jsonError || [ROUTES.callGroup, ROUTES.callNotes].some((route) => route === path))) {
+      const body = jsonError ? await response.json().catch(() => null) : { error: await response.text().catch(() => "") };
+      const error = response.status === 409 ? "busy" : response.status === 412 ? "changed" : response.status === 404 ? "not_found" : response.status === 400 ? "bad_request" : "failed";
+      return { ok: false, error, ...typeof body?.error === "string" && body.error && { reason: body.error } };
+    }
     if (response.status === 404)
       return failure("not_found");
     if (response.status === 400)
@@ -381,6 +413,9 @@
     await rememberLanguage(reply.data.language);
     return reply.data;
   }
+  async function groupedQuery(separator = "?") {
+    return (await serviceStatus())?.meetingGuards === 1 ? `${separator}groups=1` : "";
+  }
   var languageKept = null;
   async function rememberLanguage(value) {
     const language = callLanguage(value);
@@ -409,7 +444,7 @@
     }
     if (m.ui === "calls") {
       const limit = typeof m.limit === "number" && Number.isFinite(m.limit) ? Math.min(200, Math.max(1, Math.floor(m.limit))) : 50;
-      const reply = await api(`${ROUTES.calls}?limit=${limit}`, "json");
+      const reply = await api(`${ROUTES.calls}?limit=${limit}${await groupedQuery("&")}`, "json");
       return reply.ok ? { ok: true, data: reply.data.calls ?? [] } : reply;
     }
     if (m.ui === "update")
@@ -420,18 +455,50 @@
       return failure("bad_request");
     const path = callPath(m.id);
     if (m.ui === "call")
-      return api(path, "json");
+      return api(`${path}${await groupedQuery()}`, "json");
     if (m.ui === "markdown")
-      return api(`${path}/markdown`, "text");
+      return api(`${path}/markdown${await groupedQuery()}`, "text");
+    if (m.startedAt !== undefined && (typeof m.startedAt !== "number" || !Number.isFinite(m.startedAt)))
+      return failure("bad_request");
+    if (m.parts !== undefined)
+      return failure("changed");
+    if (m.guard !== undefined && !validMembershipGuard(m.guard))
+      return failure("bad_request");
+    const startedAt = typeof m.startedAt === "number" ? Math.round(m.startedAt) : undefined;
+    const guard = validMembershipGuard(m.guard) ? m.guard : undefined;
+    if (guard) {
+      const status = await serviceStatus();
+      if (status === null)
+        return failure("offline");
+      if (status.meetingGuards !== 1)
+        return failure("changed");
+    }
+    const confirmation = { startedAt, guard };
+    const mutation = (url) => guard ? guardedRoute(url) : url;
+    const post2 = (url, body) => api(mutation(url), "json", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (m.ui === "group") {
+      if (!guard || m.action !== "split" && (m.action !== "merge" || !validMembershipGuard(m.previousGuard)) || typeof m.previousId !== "string" || !CALL_ID.test(m.previousId))
+        return failure("bad_request");
+      return post2(ROUTES.callGroup, { id: m.id, action: m.action, previousId: m.previousId, previousGuard: m.previousGuard, ...confirmation });
+    }
+    if (m.ui === "notes")
+      return guard ? post2(ROUTES.callNotes, { id: m.id, ...confirmation }) : failure("bad_request");
     if (m.ui === "rename") {
       const title = callTitle(m.title);
       if (title === null)
         return failure("bad_request");
-      return api(`${path}/title`, "json", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title }) });
+      return post2(`${path}/title`, { title, ...confirmation });
     }
     if (m.ui === "delete") {
-      const started = typeof m.startedAt === "number" && Number.isFinite(m.startedAt) ? `?startedAt=${Math.round(m.startedAt)}` : "";
-      return api(`${path}${started}`, "json", { method: "DELETE" });
+      const query = new URLSearchParams;
+      if (startedAt !== undefined)
+        query.set("startedAt", String(startedAt));
+      if (guard) {
+        query.set("count", String(guard.count));
+        query.set("digest", guard.digest);
+      }
+      const url = mutation(path);
+      return api(query.size ? `${url}?${query}` : url, "json", { method: "DELETE" });
     }
     return failure("bad_request");
   }
@@ -486,7 +553,7 @@
   var checkingCalls = null;
   function checkCalls() {
     checkingCalls ??= (async () => {
-      const reply = await api(`${ROUTES.calls}?limit=20`, "json");
+      const reply = await api(`${ROUTES.calls}?limit=20${await groupedQuery("&")}`, "json");
       const calls = reply.ok ? reply.data.calls : undefined;
       if (!Array.isArray(calls))
         return;

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Meet Assistant",
-  "version": "0.9.11",
-  "version_name": "0.9.11",
+  "version": "0.10.0",
+  "version_name": "0.10.0",
   "description": "Records the Google Meet calls you join and turns them into searchable transcripts and notes on your computer.",
   "minimum_chrome_version": "121",
   "permissions": ["alarms", "notifications", "scripting", "storage"],
