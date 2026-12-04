@@ -108,7 +108,8 @@ names a colleague sitting in the same room as you, whose voice arrives through y
 
 ## Providers
 
-Every outside service is a role chosen by configuration.
+Every outside service fills a role, and the provider of a role is chosen by configuration. Adding a provider means
+adding an option to one of these rows, nothing else changes around it.
 
 | Role | Key | Options | Default |
 | --- | --- | --- | --- |

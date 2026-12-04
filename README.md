@@ -45,11 +45,23 @@ $ meet-assistant search "who owns the billing migration"
 - **macOS or Linux** (arm64 or x86_64) and **Google Chrome**. On Linux, Chrome from the .deb or .rpm package is the
   tested setup; a Chromium from snap or flatpak cannot read hidden folders, so the installer gives it a visible one.
 - `git`, `curl` and `tar` (plus `unzip` on Linux). The installer downloads its own pinned Bun; you do not need one.
-- **A DeepInfra key** for speech to text. Required; an hour of calls costs about three cents.
-- For AI notes, one of: a Claude subscription with Claude Code signed in (`claude`), a ChatGPT subscription with the
-  Codex CLI signed in (`codex login`), or an OpenAI-compatible API key. Optional: without it you still get transcripts
-  and word search.
-- Optional: a Voyage key for search by meaning. With it, the text of your calls goes to Voyage AI.
+- An account with a provider for each role you want, below.
+
+### Providers
+
+Every outside service fills a role, and the provider of each role is a setting. The installer sets up the first
+provider of each row; the list grows as more are supported.
+
+| Role | Needed | Providers | What you bring |
+| --- | --- | --- | --- |
+| Speech to text | yes | **DeepInfra** (Whisper large v3) | an API key with a balance; an hour of calls costs about three cents |
+| AI notes | optional | **Claude Code**, **Codex CLI** | a Claude subscription with `claude` signed in, or a ChatGPT subscription with `codex login` |
+| Search by meaning | optional | **Voyage AI** | an API key; with it, the text of your calls goes to Voyage AI |
+
+Without a provider for notes you still get transcripts and word search; without one for search by meaning, search is
+by words only. Each role also takes any OpenAI-compatible endpoint in place of the providers listed, and switching is
+one setting (`stt_provider`, `llm_provider`, `embed_provider`): see [Providers](docs/architecture.md#providers) and
+[Configuration](docs/configuration.md).
 
 ## Install and first run
 

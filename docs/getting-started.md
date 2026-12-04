@@ -32,17 +32,25 @@ files of the clone. A checkout runs TypeScript directly with no build step; see 
 - On Linux, user services: `systemctl --user show-environment` has to exit 0. Without them, install with
   `--no-service` and keep `meet-assistant daemon` running in a terminal while calls are recorded.
 
-### Keys and accounts
+### Providers
 
-| What | Needed | Where it comes from |
-| --- | --- | --- |
-| DeepInfra key | yes, for speech to text | sign up at [deepinfra.com](https://deepinfra.com), create a key under [API Keys](https://deepinfra.com/dash/api_keys) and add funds; an hour of calls costs about three cents |
-| Claude Code or Codex CLI, signed in | for AI notes | `claude` with a Claude subscription, or `codex login` with a ChatGPT subscription; an OpenAI-compatible API works too, see [Configuration](configuration.md#ai-notes) |
-| Voyage key | optional, for search by meaning | sign up at [voyageai.com](https://www.voyageai.com), create a key and add a payment method: the free allowance stays, and without a card requests are heavily limited |
+Speech to text, AI notes and search by meaning are three roles, each filled by a provider you choose. These are the
+providers the installer sets up; pick one per role you want.
 
-Without an AI for notes you still get transcripts and word search. Without a Voyage key, search is by words only and
-nothing goes to Voyage AI. Without a DeepInfra key the installer still installs: calls are recorded and wait for the
-key.
+| Role | Needed | Provider | How to get it |
+| --- | --- | --- | --- |
+| Speech to text | yes | DeepInfra | sign up at [deepinfra.com](https://deepinfra.com), create a key under [API Keys](https://deepinfra.com/dash/api_keys) and add funds; an hour of calls costs about three cents |
+| AI notes | optional | Claude Code | a Claude subscription, and `claude` signed in |
+| AI notes | optional | Codex CLI | a ChatGPT subscription, and `codex login` |
+| Search by meaning | optional | Voyage AI | sign up at [voyageai.com](https://www.voyageai.com), create a key and add a payment method: the free allowance stays, and without a card requests are heavily limited |
+
+Without a provider for notes you still get transcripts and word search. Without one for search by meaning, search is
+by words only and nothing goes to Voyage AI. Without a speech-to-text key the installer still installs: calls are
+recorded and wait for the key.
+
+A role is not tied to these names. Each one also takes any OpenAI-compatible endpoint, set after the installation
+with `meet-assistant config set`: the keys are in [Configuration](configuration.md#keys), and how the roles fit
+together is in [Providers](architecture.md#providers).
 
 ## Installing
 

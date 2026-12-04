@@ -25,7 +25,11 @@ test("the privacy promise names every outside service the defaults send call dat
   // A new default provider needs a name here and a word in the README.
   for (const provider of [DEFAULTS.sttProvider, DEFAULTS.embedProvider]) expect([provider, promise.includes(names[provider] ?? provider)]).toEqual([provider, true]);
   expect(promise).toContain("go\nto Voyage AI");
-  expect(block(readme, "Optional: a Voyage key")).toContain("goes to Voyage AI");
+  expect(block(readme, "| Search by meaning")).toContain("goes to Voyage AI");
+  // The providers table offers what the installer can set up: its questions and the defaults.
+  const providers = readme.slice(readme.indexOf("### Providers"), readme.indexOf("## Install and first run"));
+  for (const name of ["DeepInfra", "Claude Code", "Codex CLI", "Voyage AI"]) expect([name, providers.includes(`**${name}**`)]).toEqual([name, true]);
+  for (const key of ["stt_provider", "llm_provider", "embed_provider"]) expect([key, providers.includes(`\`${key}\``)]).toEqual([key, true]);
 });
 
 test("updates: the docs give the command the service itself recommends when it cannot read the repository", () => {
